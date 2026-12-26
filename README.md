@@ -1,106 +1,130 @@
-<div align="center" id="sglangtop">
-<img src="https://raw.githubusercontent.com/sgl-project/sglang/main/assets/logo.png" alt="logo" width="400" margin="10px"></img>
+# SGLang Gaudi2 / HPU
 
-[![PyPI](https://img.shields.io/pypi/v/sglang)](https://pypi.org/project/sglang)
-![PyPI - Downloads](https://static.pepy.tech/badge/sglang?period=month)
-[![license](https://img.shields.io/github/license/sgl-project/sglang.svg)](https://github.com/sgl-project/sglang/tree/main/LICENSE)
-[![issue resolution](https://img.shields.io/github/issues-closed-raw/sgl-project/sglang)](https://github.com/sgl-project/sglang/issues)
-[![open issues](https://img.shields.io/github/issues-raw/sgl-project/sglang)](https://github.com/sgl-project/sglang/issues)
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/sgl-project/sglang)
+An experimental Intel Gaudi2 (HPU) fork of [SGLang](https://github.com/sgl-project/sglang).
+It is based on upstream commit `588049fe2e` (2026-09-27) and adds the Gaudi2
+platform backend, native TPC kernels, ahead-of-time execution paths, and model
+ports accumulated through 2026-12-09.
 
-</div>
+> **Status: experimental research snapshot, hardware retired.**
+> Development and validation were done on 8x Intel Gaudi2 with SynapseAI
+> 1.24.1-482, Python 3.12, and the Habana PyTorch bridge. The development
+> machines have been sold, so this code has **not** been re-validated since
+> 2026-12-09. Performance numbers in the working notes are historical
+> measurements, not current guarantees.
 
-> **Gaudi/HPU fork:** This repository adds Intel Gaudi2/HPU support on top of
-> upstream SGLang (base `588049fe2e`, 2026-09-27), including DeepSeek-V4.1,
-> Qwen3.8/Qwen4 AOT, and MiniMax-H3 diffusion paths. See
-> [`GAUDI_HPU.md`](GAUDI_HPU.md) for scope, status, and third-party notes.
-> Vendor SDKs and vendor source trees are not included; see
-> [`3rdparty/README.md`](3rdparty/README.md).
+See [`GAUDI_HPU.md`](GAUDI_HPU.md) for the full scope, status, and licensing
+notes.
 
---------------------------------------------------------------------------------
+## What this fork adds
 
-<p align="center">
-<a href="https://www.sglang.io/"><b>🌐 Website</b></a> |
-<a href="https://lmsys.org/blog/"><b>Blog</b></a> |
-<a href="https://docs.sglang.io/"><b>Documentation</b></a> |
-<a href="https://roadmap.sglang.io/"><b>Roadmap</b></a> |
-<a href="https://slack.sglang.io/"><b>Join Slack</b></a> |
-<a href="https://meet.sglang.io/"><b>Weekly Dev Meeting</b></a> |
-<a href="https://github.com/sgl-project/sgl-learning-materials?tab=readme-ov-file#slides"><b>Slides</b></a>
-</p>
+- **HPU platform and runtime** — Gaudi2 device support, HCCL distributed
+  initialization, platform/argument wiring, and attention backend dispatch in
+  `python/sglang/srt/platforms/hpu.py` and
+  `python/sglang/srt/hardware_backend/hpu/`.
+- **Gaudi2 native kernels** — TPC kernels and host glue for DeepSeek-V4.1
+  (MLA/compressor/indexer, MoE, mHC, GDN, engram), shared FlashInfer-style
+  ops, MiniMax-H3 kernels, and the TP2 native bridge under `csrc/hpu/`.
+- **AOT execution stack** — a Rust AOT runtime with prefill/decode recipes in
+  `rust/sglang-hpu-moe/`, and a host-RAM/disk KV tier in
+  `rust/sglang-hpu-kv-tier/`.
+- **Model ports** — DeepSeek-V4.1-Flash on Gaudi2, Qwen3.8-27B and
+  Qwen4-35B-A3B (including QSA, GDN, MoE router and MTP paths), and
+  MiniMax-H3 diffusion on Gaudi2.
+- **Development tooling and tests** — probes, benchmark/profile launchers and
+  host profiles in `devtools/hpu/`, plus HPU unit tests under
+  `test/registered/unit/`.
 
-## News
-- [2026/07] 🔥 SGLang and Miles add day-0 support for Kimi K3 ([blog](https://lmsys.org/blog/2026-07-27-kimi-k3-day0-support/)).
-- [2026/07] RadixArk and Google bring full SGLang features to TPUs ([blog](https://lmsys.org/blog/2026-07-30-sglang-google-tpu/)).
-- [2026/07] Serving GLM5.2 NVFP4 agentic workloads with SGLang: Reaching 500 TPS in two weeks ([blog](https://lmsys.org/blog/2026-07-13-glm52-optimization/)).
-- [2026/06] 🔥 The next generation of speculative decoding: DFlash and Spec V2 ([blog](https://lmsys.org/blog/2026-06-15-next-generation-speculative-decoding-dflash-v2/)).
-- [2026/06] SGLang provides day-0 support for latest open models ([Nemotron 3 Ultra](https://lmsys.org/blog/2026-06-04-nvidia-run-nemotron-3-ultra/), [Nemotron 3 Super](https://lmsys.org/blog/2026-03-11-run-nvidia-nemotron-3-super/), [Higgs Audio v3 TTS](https://lmsys.org/blog/2026-06-04-higgs-audio-v3-tts/)).
-- [2026/04] 🔥 DeepSeek-V4 on Day 0: From Fast Inference to Verified RL with SGLang and Miles ([blog](https://lmsys.org/blog/2026-04-25-deepseek-v4/)).
-- [2026/02] 🔥 Unlocking 25x Inference Performance with SGLang on NVIDIA GB300 NVL72 ([blog](https://lmsys.org/blog/2026-02-20-gb300-inferencex/)).
-- [2026/01] SGLang Diffusion accelerates video and image generation ([blog](https://lmsys.org/blog/2026-01-16-sglang-diffusion/)).
+## Repository layout
 
-<details>
-<summary>More</summary>
+| Path | Contents |
+| --- | --- |
+| `python/sglang/srt/platforms/hpu.py` | HPU platform registration and device properties |
+| `python/sglang/srt/hardware_backend/hpu/` | HPU attention, MoE, GDN, QSA, DeepSeek-V4.1 (`dsv4/`) and native bridge integration |
+| `python/sglang/kernels/ops/hpu/` | JIT HPU kernel definitions |
+| `csrc/hpu/` | Gaudi2 native C/C++ kernels, PyTorch extensions and build files |
+| `rust/sglang-hpu-moe/` | Card-free AOT compiler/runtime for Qwen3.8, Qwen4 and MiniMax-H3 |
+| `rust/sglang-hpu-kv-tier/` | Tiered KV-cache host/disk helper |
+| `devtools/hpu/` | Build scripts, profiles, probes, benchmarks and working notes |
+| `docs/docs/hardware-platforms/gaudi-hpus.mdx` | Documentation for the HPU backend |
+| `docs/docs/hardware-platforms/gaudi-dsv4/` | DeepSeek-V4.1 AOT investigation notes |
+| `3rdparty/` | Upstream SGLang AMD files; vendor SDK notes in `3rdparty/README.md` |
 
-- [2025/12] SGLang provides day-0 support for latest open models ([MiMo-V2-Flash](https://lmsys.org/blog/2025-12-16-mimo-v2-flash/), [Nemotron 3 Nano](https://lmsys.org/blog/2025-12-15-run-nvidia-nemotron-3-nano/), [Mistral Large 3](https://github.com/sgl-project/sglang/pull/14213), [LLaDA 2.0 Diffusion LLM](https://lmsys.org/blog/2025-12-19-diffusion-llm/), [MiniMax M2](https://lmsys.org/blog/2025-11-04-miminmax-m2/)).
-- [2025/11] SGLang Diffusion accelerates video and image generation ([blog](https://lmsys.org/blog/2025-11-07-sglang-diffusion/)).
-- [2025/10] SGLang now runs natively on TPU with the SGLang-Jax backend ([blog](https://lmsys.org/blog/2025-10-29-sglang-jax/)).
-- [2025/10] PyTorch Conference 2025 SGLang Talk ([slide](https://github.com/sgl-project/sgl-learning-materials/blob/main/slides/sglang_pytorch_2025.pdf)).
-- [2025/10] SGLang x Nvidia SF Meetup on 10/2 ([recap](https://x.com/lmsysorg/status/1975339501934510231)).
-- [2025/09] Deploying DeepSeek on GB200 NVL72 with PD and Large Scale EP (Part II): 3.8x Prefill, 4.8x Decode Throughput ([blog](https://lmsys.org/blog/2025-09-25-gb200-part-2/)).
-- [2025/09] SGLang Day 0 Support for DeepSeek-V3.2 with Sparse Attention ([blog](https://lmsys.org/blog/2025-09-29-deepseek-V32/)).
-- [2025/08] SGLang x AMD SF Meetup on 8/22: Hands-on GPU workshop, tech talks by AMD/xAI/SGLang, and networking ([Roadmap](https://github.com/sgl-project/sgl-learning-materials/blob/main/slides/amd_meetup_sglang_roadmap.pdf), [Large-scale EP](https://github.com/sgl-project/sgl-learning-materials/blob/main/slides/amd_meetup_sglang_ep.pdf), [Highlights](https://github.com/sgl-project/sgl-learning-materials/blob/main/slides/amd_meetup_highlights.pdf), [AITER/MoRI](https://github.com/sgl-project/sgl-learning-materials/blob/main/slides/amd_meetup_aiter_mori.pdf), [Wave](https://github.com/sgl-project/sgl-learning-materials/blob/main/slides/amd_meetup_wave.pdf)).
-- [2025/08] SGLang provides day-0 support for OpenAI gpt-oss model ([instructions](https://github.com/sgl-project/sglang/issues/8833))
-- [2025/06] SGLang, the high-performance serving infrastructure powering trillions of tokens daily, has been awarded the third batch of the Open Source AI Grant by a16z ([a16z blog](https://a16z.com/advancing-open-source-ai-through-benchmarks-and-bold-experimentation/)).
-- [2025/06] Deploying DeepSeek on GB200 NVL72 with PD and Large Scale EP (Part I): 2.7x Higher Decoding Throughput ([blog](https://lmsys.org/blog/2025-06-16-gb200-part-1/)).
-- [2025/05] Deploying DeepSeek with PD Disaggregation and Large-scale Expert Parallelism on 96 H100 GPUs ([blog](https://lmsys.org/blog/2025-05-05-large-scale-ep/)).
-- [2025/03] Supercharge DeepSeek-R1 Inference on AMD Instinct MI300X ([AMD blog](https://rocm.blogs.amd.com/artificial-intelligence/DeepSeekR1-Part2/README.html))
-- [2025/03] SGLang Joins PyTorch Ecosystem: Efficient LLM Serving Engine ([PyTorch blog](https://pytorch.org/blog/sglang-joins-pytorch/))
-- [2025/02] Unlock DeepSeek-R1 Inference Performance on AMD Instinct™ MI300X GPU ([AMD blog](https://rocm.blogs.amd.com/artificial-intelligence/DeepSeekR1_Perf/README.html))
-- [2025/01] SGLang provides day one support for DeepSeek V3/R1 models on NVIDIA and AMD GPUs with DeepSeek-specific optimizations. ([instructions](https://github.com/sgl-project/sglang/tree/main/benchmark/deepseek_v3), [AMD blog](https://www.amd.com/en/developer/resources/technical-articles/amd-instinct-gpus-power-deepseek-v3-revolutionizing-ai-development-with-sglang.html), [10+ other companies](https://x.com/lmsysorg/status/1887262321636221412))
-- [2024/12] v0.4 Release: Zero-Overhead Batch Scheduler, Cache-Aware Load Balancer, Faster Structured Outputs ([blog](https://lmsys.org/blog/2024-12-04-sglang-v0-4/)).
-- [2024/10] The First SGLang Online Meetup ([slides](https://github.com/sgl-project/sgl-learning-materials?tab=readme-ov-file#the-first-sglang-online-meetup)).
-- [2024/09] v0.3 Release: 7x Faster DeepSeek MLA, 1.5x Faster torch.compile, Multi-Image/Video LLaVA-OneVision ([blog](https://lmsys.org/blog/2024-09-04-sglang-v0-3/)).
-- [2024/07] v0.2 Release: Faster Llama3 Serving with SGLang Runtime (vs. TensorRT-LLM, vLLM) ([blog](https://lmsys.org/blog/2024-07-25-sglang-llama3/)).
-- [2024/02] SGLang enables **3x faster JSON decoding** with compressed finite state machine ([blog](https://lmsys.org/blog/2024-02-05-compressed-fsm/)).
-- [2024/01] SGLang provides up to **5x faster inference** with RadixAttention ([blog](https://lmsys.org/blog/2024-01-17-sglang/)).
-- [2024/01] SGLang powers the serving of the official **LLaVA v1.6** release demo ([usage](https://github.com/haotian-liu/LLaVA?tab=readme-ov-file#demo)).
+## Getting started
 
-</details>
+### Prerequisites
 
-## About
-SGLang is a high-performance serving framework for large language models and multimodal models.
-It is designed to deliver low-latency and high-throughput inference across a wide range of setups, from a single GPU to large distributed clusters.
-Its core features include:
+- Intel Gaudi2 accelerators (the documented results were measured on 8 cards;
+  many profiles target 1, 2 or 4 cards).
+- A compatible Habana driver and SynapseAI runtime. The verified stack was
+  SynapseAI `1.24.1-482` with Python 3.12 and the Habana PyTorch bridge.
+- For rebuilding native kernels: `tpc-clang` and the Habana headers
+  (`/usr/include/habanalabs`, `/usr/lib/habanatools/include`).
+- Optional external components used during development (Triton Gaudi backend,
+  Gaudi PyTorch bridge sources, etc.) are listed in
+  [`3rdparty/README.md`](3rdparty/README.md). Proprietary SynapseAI packages
+  are **not** redistributed in this repository.
 
-- **Fast Runtime**: Provides efficient serving with RadixAttention for prefix caching, a zero-overhead CPU scheduler, prefill-decode disaggregation, speculative decoding, continuous batching, paged attention, tensor/pipeline/expert/data parallelism, structured outputs, chunked prefill, quantization (FP4/FP8/INT4/AWQ/GPTQ), and multi-LoRA batching.
-- **Broad Model Support**: Supports a wide range of language models (Llama, Qwen, DeepSeek, Kimi, GLM, GPT, Gemma, Mistral, etc.), embedding models (e5-mistral, gte, mcdse), reward models (Skywork), and diffusion models (WAN, Qwen-Image), with easy extensibility for adding new models. Compatible with most Hugging Face models and OpenAI APIs.
-- **Extensive Hardware Support**: Runs on NVIDIA GPUs (GB200/B300/H100/A100/Spark/5090), AMD GPUs (MI355/MI300), Intel Xeon CPUs, Google TPUs, Ascend NPUs, and more.
-- **Active Community**: SGLang is open-source and supported by a vibrant community with widespread industry adoption, powering over 400,000 GPUs worldwide.
-- **RL & Post-Training Backbone**: SGLang is a proven rollout backend used for training many frontier models, with native RL integrations and adoption by well-known post-training frameworks such as [**AReaL**](https://github.com/inclusionAI/AReaL), [**Miles**](https://github.com/radixark/miles), [**slime**](https://github.com/THUDM/slime), [**Tunix**](https://github.com/google/tunix), [**verl**](https://github.com/volcengine/verl) and more.
+### Read next
 
-## Getting Started
-- [Install SGLang](https://docs.sglang.io/get_started/install.html)
-- [Quick Start](https://docs.sglang.io/basic_usage/send_request.html)
-- [Cookbook](https://docs.sglang.io/cookbook) — the deployment command we recommend for each supported model
-- [Backend Tutorial](https://docs.sglang.io/basic_usage/openai_api_completions.html)
-- [Frontend Tutorial](https://docs.sglang.io/references/frontend/frontend_tutorial.html)
-- [Contribution Guide](https://docs.sglang.io/developer_guide/contribution_guide.html)
+- [`GAUDI_HPU.md`](GAUDI_HPU.md) — project scope, status and licensing.
+- [`docs/docs/hardware-platforms/gaudi-hpus.mdx`](docs/docs/hardware-platforms/gaudi-hpus.mdx) —
+  HPU backend contract, DeepSeek-V4.1 launch arguments and environment switches.
+- [`csrc/hpu/README.md`](csrc/hpu/README.md) — building the native kernel
+  library and TP2 bridge.
+- [`devtools/hpu/README.md`](devtools/hpu/README.md) and
+  [`devtools/hpu/DSV41.md`](devtools/hpu/DSV41.md) — build/run profiles,
+  profiling probes, benchmarks and measured results.
+- [`devtools/hpu/profiles/`](devtools/hpu/profiles/) — launch profiles
+  (templates; adjust model paths, host addresses and device assignment for
+  your environment).
 
-## Benchmark and Performance
-Learn more in the release blogs: [v0.2 blog](https://lmsys.org/blog/2024-07-25-sglang-llama3/), [v0.3 blog](https://lmsys.org/blog/2024-09-04-sglang-v0-3/), [v0.4 blog](https://lmsys.org/blog/2024-12-04-sglang-v0-4/), [Large-scale expert parallelism](https://lmsys.org/blog/2025-05-05-large-scale-ep/), [GB200 rack-scale parallelism](https://lmsys.org/blog/2025-09-25-gb200-part-2/), [GB300 long context](https://lmsys.org/blog/2026-02-19-gb300-longctx/).
+### Building the native kernel library
 
-## Adoption and Sponsorship
-SGLang has been deployed at large scale, generating trillions of tokens in production each day. It is trusted and adopted by a wide range of leading enterprises and institutions, including xAI, NVIDIA, AMD, Intel, LinkedIn, Cursor, Oracle Cloud, Google Cloud, Microsoft Azure, AWS, Atlas Cloud, Voltage Park, Nebius, DataCrunch, Novita, RunPod, InnoMatrix, Modal, MIT, UCLA, the University of Washington, Stanford, UC Berkeley, Tsinghua University, Baseten, Baidu, AntGroup, Alibaba, Tencent, and other major technology organizations.
-As an open-source LLM inference engine, SGLang has become the de facto industry standard, with deployments running on over 400,000 GPUs worldwide.
-SGLang is currently hosted under the non-profit open-source organization [LMSYS](https://lmsys.org/about/).
+```bash
+cmake -S csrc/hpu/deepseek_v4 -B build/hpu-kernels -DCMAKE_BUILD_TYPE=Release
+cmake --build build/hpu-kernels -j
+ctest --test-dir build/hpu-kernels
+```
 
-<img src="https://raw.githubusercontent.com/sgl-project/sgl-learning-materials/refs/heads/main/slides/adoption.png" alt="logo" width="800" margin="10px"></img>
+Then provide the built extension to SGLang through
+`SGLANG_HPU_DSV4_NATIVE_LIBRARY_DIR`; see `csrc/hpu/README.md` and the Gaudi
+documentation page for the full environment setup.
 
-## Contact Us
-For enterprises interested in adopting or deploying SGLang at scale, including technical consulting, sponsorship opportunities, or partnership inquiries, please contact us at [sglang@lmsys.org](mailto:sglang@lmsys.org).
+### Tests
 
-Long-term active SGLang contributors are eligible for coding agent sponsorship, such as Cursor, Claude Code, or OpenAI Codex. Email [sglang@lmsys.org](mailto:sglang@lmsys.org) with your most important commits or pull requests.
+```bash
+PYTHONPATH=python python -m pytest test/registered/unit/test_hpu_*.py
+```
 
-## Acknowledgment
-We learned the design and reused code from the following projects: [Guidance](https://github.com/guidance-ai/guidance), [vLLM](https://github.com/vllm-project/vllm), [LightLLM](https://github.com/ModelTC/lightllm), [FlashInfer](https://github.com/flashinfer-ai/flashinfer), [Outlines](https://github.com/outlines-dev/outlines), and [LMQL](https://github.com/eth-sri/lmql).
+Device-dependent tests require a working Gaudi2 + SynapseAI installation;
+CPU-only tests and unit tests can be inspected without accelerators.
+
+## Third-party components
+
+The public snapshot keeps only upstream SGLang's `3rdparty/amd` plus a short
+inventory in [`3rdparty/README.md`](3rdparty/README.md). Large vendor source
+trees, proprietary SDK binaries, and private submodules from the original
+development tree are intentionally omitted. See
+[`3rdparty/README.md`](3rdparty/README.md) for upstream sources and notes.
+
+## License and attribution
+
+This fork retains SGLang's Apache-2.0 [`LICENSE`](LICENSE). Native HPU sources
+also include `csrc/hpu/LICENSE` and `csrc/hpu/deepseek_v4/NOTICE`; portions of
+the HPU implementation follow or derive from the public `1Cat-vLLM-Gaudi`
+project and Intel/Habana software, and retain their attribution notices.
+
+The public history consists of upstream SGLang history through
+`588049fe2e` plus one snapshot commit, keeping removed vendor blobs and internal
+development history out of the public repository.
+
+## Upstream SGLang
+
+For general SGLang installation, OpenAI-compatible serving, supported hardware
+and community resources, see the upstream project:
+
+- Repository: <https://github.com/sgl-project/sglang>
+- Documentation: <https://docs.sglang.io/>
+- [Upstream getting started](https://docs.sglang.io/get_started/install.html) ·
+  [Cookbook](https://docs.sglang.io/cookbook) ·
+  [Contribution guide](https://docs.sglang.io/developer_guide/contribution_guide.html)
