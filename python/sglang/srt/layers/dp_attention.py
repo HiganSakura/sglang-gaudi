@@ -32,7 +32,7 @@ from sglang.srt.runtime_context import (
     get_resources,
     get_stream,
 )
-from sglang.srt.utils import get_bool_env_var, is_cpu, is_hip
+from sglang.srt.utils import get_bool_env_var, is_cpu, is_hip, is_hpu
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -136,6 +136,7 @@ def update_dp_attention_post_scale(new_dp_size: int, new_dp_rank: int):
 _is_hip = is_hip()
 _USE_ROCM700A_WA = _is_hip and get_bool_env_var("SGLANG_USE_ROCM700A")
 _is_cpu = is_cpu()
+_is_hpu = is_hpu()
 
 
 class DpPaddingMode(IntEnum):
@@ -179,6 +180,9 @@ class DpPaddingMode(IntEnum):
             if get_flags().dp.max_len_with_idle and min(global_num_tokens) == 0:
                 return DpPaddingMode.MAX_LEN
             return DpPaddingMode.SUM_LEN
+
+        if get_flags().dp.idle_as_decode:
+            return cls.MAX_LEN
 
         # we choose the mode that minimizes the communication cost
         # prefer MAX_LEN when communication cost is equal to enable symmetric memory
@@ -468,6 +472,7 @@ def init_dp_gathered_buffer(model_config: ModelConfig):
     get_flags().dp.max_len_with_idle = (
         getattr(model_config.hf_config, "hybrid_override_pattern", None) is not None
     )
+    get_flags().dp.idle_as_decode = _is_hpu
     _DpGatheredBufferWrapper.set_metadata(
         hidden_size=model_config.hidden_size,
         dtype=model_config.dtype,
@@ -485,6 +490,13 @@ def is_allocation_symmetric() -> bool:
 
 def get_dp_local_info(forward_batch: ForwardBatch) -> Tuple[torch.Tensor, torch.Tensor]:
     # `get_dp_local_info` is only called in global DP gather and scatter. We use global DP rank here.
+    if forward_batch.dp_local_start_pos is None and _is_hpu:
+        # Gaudi copies with the sliced copy_ (no Triton), whose bounds must be host ints: device ones are read back,
+        # a sync and a graph break at every layer's gather and scatter.
+        (
+            forward_batch.dp_local_start_pos,
+            forward_batch.dp_local_num_tokens,
+        ) = get_dp_local_slice_cpu(forward_batch, False, None)
     if forward_batch.dp_local_start_pos is None:
         dp_rank = dp_slot_in(forward_batch.global_num_tokens_gpu)
         cumtokens = torch.cumsum(forward_batch.global_num_tokens_gpu, dim=0)
@@ -548,7 +560,8 @@ def memcpy_cpu(dst, src, dim, offset, sz, offset_src):
     dst[dst_start : dst_start + actual_sz].copy_(src[src_start : src_start + actual_sz])
 
 
-memcpy_func = memcpy_cpu if _is_cpu else memcpy_triton
+# Gaudi has no Triton driver; the sliced copy runs on any device.
+memcpy_func = memcpy_cpu if _is_cpu or _is_hpu else memcpy_triton
 
 
 def memcpy(dst, src, dim, offset, sz, offset_src):
@@ -568,9 +581,11 @@ def _dp_gather_via_all_reduce(
     assert global_tokens.is_contiguous()
 
     if local_tokens.shape[0] > 0 and (is_partial or get_parallel().attn_tp_rank == 0):
-        assert local_tokens.untyped_storage() is not global_tokens.untyped_storage(), (
-            "aliasing between global_tokens and local_tokens not allowed"
-        )
+        # Storage identity is not traceable, and breaking here (inside a context manager) sent the whole compiled step
+        # to eager; in a compiled step the buffers are graph values anyway.
+        assert torch.compiler.is_compiling() or (
+            local_tokens.untyped_storage() is not global_tokens.untyped_storage()
+        ), "aliasing between global_tokens and local_tokens not allowed"
 
         memcpy(global_tokens, local_tokens, 0, local_start_pos, local_num_tokens, False)
 
@@ -935,9 +950,10 @@ def dp_scatter(
     assert local_tokens.is_contiguous()
     assert global_tokens.is_contiguous()
     if local_tokens.shape[0] > 0:
-        assert local_tokens.untyped_storage() is not global_tokens.untyped_storage(), (
-            "aliasing between local_tokens and global_tokens not allowed"
-        )
+        # Not traceable; see _dp_gather_via_all_reduce.
+        assert torch.compiler.is_compiling() or (
+            local_tokens.untyped_storage() is not global_tokens.untyped_storage()
+        ), "aliasing between local_tokens and global_tokens not allowed"
 
         memcpy(local_tokens, global_tokens, 0, local_start_pos, local_num_tokens, True)
 

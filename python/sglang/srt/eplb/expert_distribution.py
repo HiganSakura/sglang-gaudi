@@ -19,7 +19,7 @@ import math
 import time
 from abc import ABC
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import (
@@ -206,7 +206,10 @@ class ExpertDistributionRecorder(ABC):
 
 
 class _ExpertDistributionRecorderNoop(ExpertDistributionRecorder):
-    pass
+    def with_current_layer(self, layer_idx):
+        # ``nullcontext``, not the base class's generator: a compiled step can graph-break inside a layer (at a
+        # collective), and Dynamo cannot resume inside a generator context manager.
+        return nullcontext()
 
 
 class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):

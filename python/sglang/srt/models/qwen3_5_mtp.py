@@ -39,7 +39,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_spec,
 )
-from sglang.srt.utils import add_prefix, get_bool_env_var, is_hip, is_npu
+from sglang.srt.utils import add_prefix, get_bool_env_var, is_hip, is_hpu, is_npu
 
 logger = logging.getLogger(__name__)
 
@@ -155,6 +155,21 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                 )
 
         self.logits_processor = LogitsProcessor(config)
+        # The draft worker replaces the embedding and LM head with the target's before any forward
+        # (EAGLEWorkerV2 set_embed_and_head) when it holds the whole model; on Gaudi the KV pool is sized from the
+        # memory the loaded weights take, so the two vocab-sized copies (~5 GB) are not allocated at all.
+        if is_hpu() and get_parallel().pp_size == 1:
+            self.model.embed_tokens.weight = nn.Parameter(torch.empty(0), requires_grad=False)
+            if not config.tie_word_embeddings:
+                self.lm_head.weight = nn.Parameter(torch.empty(0), requires_grad=False)
+        # Gaudi with the target on AOT recipes: the decode-time draft extend runs as a compiled program too.
+        self._aot = None
+        if is_hpu() and envs.SGLANG_HPU_QWEN38_AOT_DIR.get() is not None:
+            from sglang.srt.hardware_backend.hpu.aot_model import AotDraft, AotModel
+
+            if AotModel.primary is None or not AotModel.primary.verify_batches:
+                raise RuntimeError("an AOT MTP draft needs the target's AOT runtime with verify recipes")
+            self._aot = AotDraft(self, AotModel.primary)
 
     @classmethod
     def get_model_config_for_expert_location(cls, config):
@@ -222,6 +237,16 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                 input_embeds[last_indices] = self.model.embed_tokens(
                     input_ids[last_indices]
                 )
+
+            if self._aot is not None and forward_batch.forward_mode.is_draft_extend_v2():
+                hidden_states = self._aot.extend(positions, forward_batch)
+                return self.logits_processor(input_ids, hidden_states, self.lm_head, forward_batch)
+            if self._aot is not None and forward_batch.forward_mode.is_decode():
+                hidden_states = self._aot.decode(positions, forward_batch)
+                return self.logits_processor(input_ids, hidden_states, self.lm_head, forward_batch)
+            if self._aot is not None and forward_batch.forward_mode.is_extend():
+                hidden_states = self._aot.prefill(positions, forward_batch)
+                return self.logits_processor(input_ids, hidden_states, self.lm_head, forward_batch)
 
             if input_embeds is None:
                 input_embeds = self.model.embed_tokens(input_ids)
@@ -347,7 +372,8 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                 "model.language_model.embed_tokens.weight",
             ):
                 param_name = "model.embed_tokens.weight"
-                if param_name in params_dict:
+                # An empty placeholder is the target's embedding to come (see __init__).
+                if param_name in params_dict and params_dict[param_name].numel() > 0:
                     param = params_dict[param_name]
                     weight_loader = getattr(
                         param, "weight_loader", default_weight_loader

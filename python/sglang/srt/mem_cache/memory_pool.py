@@ -81,6 +81,7 @@ from sglang.srt.utils import (
     is_float4_e2m1fn_x2,
     is_gfx95_supported,
     is_hip,
+    is_hpu,
     is_npu,
     is_xpu,
     next_power_of_2,
@@ -107,6 +108,7 @@ _MAMBA_DEBUG_ASSERTS = os.environ.get("SGLANG_MAMBA_DEBUG_ASSERTS", "0") == "1"
 GB = 1024 * 1024 * 1024
 _is_cuda = is_cuda()
 _is_npu = is_npu()
+_is_hpu = is_hpu()
 _is_cpu = is_cpu()
 _is_xpu = is_xpu()
 _cpu_has_amx_support = cpu_has_amx_support()
@@ -129,16 +131,31 @@ def conv_window_dedup_enabled(
     """Whether the deduplicated sliding-window conv-intermediate layout is safe.
 
     It is safe for CUDA linear draft chains whose kernels consume the window raw.
-    Tree verify, NPU/CPU, and KDA keep dense windows: tree ancestors need independent
+    Tree verify, NPU/CPU/HPU, and KDA keep dense windows: tree ancestors need independent
     windows, platform kernels expect contiguous steps, and KDA transposes the window
     before conv so the overlapping ``as_strided`` layout would corrupt stores.
     """
     return (
         not is_npu
         and not is_cpu
+        and not _is_hpu
         and not is_kda
         and (speculative_eagle_topk is None or speculative_eagle_topk <= 1)
     )
+
+
+def _copy_slot_rows_hpu(
+    pool: torch.Tensor, src_slots: torch.Tensor, dst_slots: torch.Tensor
+) -> None:
+    """pool [layers, slots, ...]: every layer's dst slot takes its src slot. An indexed write over the slot axis
+    materializes gigabytes of temporaries on HPU; the pool as [layers * slots, ...] rows takes one row gather and one
+    in-place index_copy_ (all sources are read before any destination is written)."""
+    layers, slots = pool.shape[:2]
+    rows = pool.view(layers * slots, *pool.shape[2:])
+    base = torch.arange(layers, dtype=torch.int64, device=pool.device)[:, None] * slots
+    src = (base + src_slots.to(pool.device, torch.int64).view(1, -1)).flatten()
+    dst = (base + dst_slots.to(pool.device, torch.int64).view(1, -1)).flatten()
+    rows.index_copy_(0, dst, rows.index_select(0, src))
 
 
 def get_tensor_size_bytes(t: Union[torch.Tensor, List[torch.Tensor]]):
@@ -309,6 +326,21 @@ class ReqToTokenPool:
         self._aux_cache: Any = None
 
     def write(self, indices, values):
+        if (
+            _is_hpu
+            and isinstance(indices, tuple)
+            and len(indices) == 2
+            and all(isinstance(i, torch.Tensor) and i.ndim == 1 for i in indices)
+            and isinstance(values, torch.Tensor)
+            and values.ndim == 1
+            and self.req_to_token.is_contiguous()
+        ):
+            # A (row, column) pair through flattened indices: index_copy_ instead of an eager index_put_, ~4x cheaper
+            # on Gaudi (SERVING_PERFORMANCE.md 404).  Each (row, column) is written once per call.
+            rows, cols = indices
+            flat = rows.to(torch.int64) * self.req_to_token.shape[1] + cols.to(torch.int64)
+            self.req_to_token.view(-1).index_copy_(0, flat, values.to(self.req_to_token.dtype))
+            return
         self.req_to_token[indices] = values
 
     def available_size(self):
@@ -771,7 +803,11 @@ class MambaPool:
                 # KDA verify kernel takes intermediate_states_buffer=None (skips the
                 # per-step write, CACHE_INTERMEDIATE_STATES=False) and the commit
                 # replays the ring into the checkpoint instead. This is the memory win.
-                if enable_linear_replayssm_spec:
+                from sglang.srt.hardware_backend.hpu.spec_state import aot_owns_verify_state
+
+                # The Gaudi AOT verify keeps its per-step state in its own buffers: none here either.
+                verify_state_here = not aot_owns_verify_state()
+                if enable_linear_replayssm_spec or not verify_state_here:
                     intermediate_ssm_state_cache = None
                 else:
                     intermediate_ssm_state_cache = torch.zeros(
@@ -814,7 +850,9 @@ class MambaPool:
                     )
                 )
                 self._intermediate_conv_window_phys = []
-                if dedup_conv_window:
+                if not verify_state_here:
+                    intermediate_conv_window_cache = []
+                elif dedup_conv_window:
                     win_len = cache_params.shape.conv_kernel - 1
                     self.conv_window_axis = self._detect_conv_window_axis(
                         conv_state_shape, win_len
@@ -1001,6 +1039,10 @@ class MambaPool:
         """Zero out mamba state at the given pool indices. Must run on forward stream."""
         for sibling in self._slot_siblings:
             sibling.reset_slots(indices)
+        if _is_hpu:
+            # The HPU prefill masks a slot's conv history and SSM state by has_initial_state, so a new request never
+            # reads it; an indexed write into the pool costs ~4 GB of temporaries a slot (OOM at a full admission).
+            return
         if self._should_fuse_slot_ops():
             from sglang.srt.mem_cache.mamba_slot_fused import fused_clear_conv_slots
 
@@ -1048,7 +1090,11 @@ class MambaPool:
                 f"(write_pos==0), got {src_wp.tolist()} for src "
                 f"{src_indices.tolist()}"
             )
-        if self._should_fuse_slot_ops():
+        if _is_hpu:
+            for pool in (*self.mamba_cache.conv, self.mamba_cache.temporal):
+                if pool.numel() > 0:
+                    _copy_slot_rows_hpu(pool, src_indices, dst_indices)
+        elif self._should_fuse_slot_ops():
             from sglang.srt.mem_cache.mamba_slot_fused import fused_copy_conv_slots
 
             if envs.SGLANG_DEBUG_MEMORY_POOL.get():
@@ -2083,9 +2129,10 @@ class MHATokenToKVPool(KVCache):
             else None
         )
 
-        if enable_kv_cache_copy and not self.use_hnd:
+        if enable_kv_cache_copy and not self.use_hnd and not _is_hpu:
             # The tiled byte copy assumes NHD slot-rows; HND uses a (page, off)
             # gather in move_kv_cache instead, so skip the slot-row copy config.
+            # Gaudi runs no Triton, and verifies chains only (no tree compaction to move KV for).
             self._init_kv_copy_and_warmup()
         else:
             self._kv_copy_config = None
@@ -2260,28 +2307,30 @@ class MHATokenToKVPool(KVCache):
         return buffers
 
     def _init_data_ptrs_and_strides(self):
+        # The pointer tables feed the CUDA/Triton copy kernels; HPU has no uint64 device tensors and no such kernels.
+        device = "cpu" if _is_hpu else self.device
         self.k_data_ptrs = torch.tensor(
             [x.data_ptr() for x in self.k_buffer],
             dtype=torch.uint64,
-            device=self.device,
+            device=device,
         )
         self.v_data_ptrs = torch.tensor(
             [x.data_ptr() for x in self.v_buffer],
             dtype=torch.uint64,
-            device=self.device,
+            device=device,
         )
         slot_move_pointer_buffers = self._slot_move_pointer_buffers()
         self.data_ptrs = torch.tensor(
             [x.data_ptr() for x in slot_move_pointer_buffers],
             dtype=torch.uint64,
-            device=self.device,
+            device=device,
         )
         self.data_strides = torch.tensor(
             [
                 np.prod(x.shape[1:]) * x.dtype.itemsize
                 for x in slot_move_pointer_buffers
             ],
-            device=self.device,
+            device=device,
         )
 
     def _kv_buffer_shapes(self):

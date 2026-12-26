@@ -1000,9 +1000,95 @@ class DefaultModelLoader(BaseModelLoader):
                     quant_config,
                 )
 
-            self.load_weights_and_postprocess(
-                model, self._get_all_weights(model_config, model), target_device
+            # Prepared-weight load (SERVING_PERFORMANCE.md 187).  It has to REPLACE the checkpoint load rather than
+            # follow it: the prepared directory exists precisely because the checkpoint does not fit a four-card
+            # topology, so loading it first spends the memory this path is meant to save.  The postprocessing is
+            # still run, because that is where the DSV4 expert ABI is bound.
+            _prepared_dir = os.environ.get("SGLANG_HPU_DSV41_PREPARED_DIR", "").strip()
+            _raw_dir = os.environ.get("SGLANG_HPU_DSV41_RAW_DIR", "").strip()
+            # This path is for the *target* model.  A draft (nextn/DSpark) model owns its own `load_weights`, which maps
+            # `mtp.*` onto its stages - and it has no `layers`, because its layers live under `stages` and the transformer is
+            # the target's (SERVING_PERFORMANCE.md 649).  Loading a draft through the raw plan failed with
+            # `DeepseekV4ForCausalLMDSpark has no attribute 'layers'`; falling through to its own loader is what it expects.
+            _is_target_model = hasattr(model, "layers") or hasattr(
+                getattr(model, "model", None), "layers"
             )
+            if (_prepared_dir or _raw_dir) and _is_target_model:
+                from sglang.srt.hardware_backend.hpu.dsv4.prepared_load import load_rank
+
+                # The rank loads the whole model: the TP2 x PP2 topology is archived
+                # (devtools/hpu/archived/README.md) and the scheduler refuses pp_size > 1 at init, so there is no
+                # per-stage shard to find.  The stage-numbering branch that used to live here (PPMissingLayer
+                # placeholders, load_rank_by_layers) existed only to map 1Cat's split onto sglang's, and it went with
+                # that topology (SERVING_PERFORMANCE.md 213, 238, 239, 242 record what it cost to get right).
+                if _raw_dir:
+                    # The raw HF checkpoint is the source of truth (SERVING_PERFORMANCE.md 572-573): full width, no TP
+                    # halves, so this loads the non-MoE part straight from it and leaves the routed experts to the pool.
+                    # The prepared artifact is then not used at all - which is the point of the env var.
+                    from sglang.srt.hardware_backend.hpu.dsv4.raw_load import load_dense_from_raw
+
+                    _dense_report = load_dense_from_raw(model, _raw_dir)
+                    _expert_report = None
+                else:
+                    _dense_report, _expert_report = load_rank(
+                        model, self.load_config.tp_rank, _prepared_dir
+                    )
+                # DP-X: bind the expert pool here, not in the DSV4.1 preload.  The preload runs after
+                # postprocess_weights, and postprocess is where the quant method makes a second copy of the planes it
+                # was handed (SERVING_PERFORMANCE.md 525); binding first is what makes the layers "prepared" before
+                # that decision, so the copy has nothing to do.
+                from sglang.srt.hardware_backend.hpu.dsv4.host_tier import install_expert_pool
+
+                _dpx_runtime = install_expert_pool(model)
+                if _dpx_runtime is not None:
+                    # The scheduler publishes this card's numbers on its step tick (Scheduler._publish_dsv41_status), and the
+                    # model is what the two processes share (SERVING_PERFORMANCE.md 587).
+                    model._dsv41_expert_runtime = _dpx_runtime
+
+                import torch as _t1
+                # Drain the load's deferred work HERE, while the card still has room for it.  Each layer's copy is
+                # queued by the lazy frontend and only executes at a sync, so left alone it is drained one module at a
+                # time by postprocess's per-module flush - about 3 GB a module, seven modules, then out
+                # (SERVING_PERFORMANCE.md 526).  Flushing once executes them in sequence, each freeing its staging
+                # before the next.
+                from sglang.srt.hardware_backend.hpu.lazy import flush_lazy_graph
+
+                flush_lazy_graph()
+                _t1.hpu.synchronize()
+                _f1, _t1t = _t1.hpu.mem_get_info()
+                print(
+                    "[boundary] after prepared load: free %.1f GiB of %.1f GiB"
+                    % (_f1 / 2**30, _t1t / 2**30),
+                    flush=True,
+                )
+                logger.info(
+                    "prepared load tp_rank=%d: dense %s, experts %s",
+                    self.load_config.tp_rank,
+                    _dense_report,
+                    _expert_report,
+                )
+                DefaultModelLoader.postprocess_weights(model, target_device)
+                from sglang.srt.hardware_backend.hpu.dsv4.device_engram import bind_at_load
+
+                bind_at_load(model)
+                # Bracket the one allocation that fails after a successful prepared load (SERVING_PERFORMANCE.md 200).
+                # The request is 566231040 bytes and the card has had more than that free every time it was measured,
+                # so the figure at THIS moment is the one that has never been taken.
+                import torch as _torch
+
+                _torch.hpu.synchronize()
+                _free, _total = _torch.hpu.mem_get_info()
+                _torch.hpu.synchronize()
+                _free2, _total2 = _torch.hpu.mem_get_info()
+                print(
+                    "[boundary] after postprocess_weights: free %.1f GiB of %.1f GiB (post-sync %.1f)"
+                    % (_free / 2**30, _total / 2**30, _free2 / 2**30),
+                    flush=True,
+                )
+            else:
+                self.load_weights_and_postprocess(
+                    model, self._get_all_weights(model_config, model), target_device
+                )
 
         self.counter_after_loading_weights = time.perf_counter()
         return model.eval()
@@ -1077,8 +1163,21 @@ class DefaultModelLoader(BaseModelLoader):
             # to be on the global target device. This scope is for the
             # case where cpu offloading is used, where we will move the
             # parameters onto device for processing and back off after.
+            #
+            # Instrumented because the one allocation that fails after a prepared load (SERVING_PERFORMANCE.md 198,
+            # 209) reports only its size: PT_DEVMEM prints 566231040 bytes and nothing about the caller.  Logging the
+            # module and the free memory before each hook names the caller, which is what the size cannot.
             with device_loading_context(module, target_device):
                 quant_method.process_weights_after_loading(module)
+            from sglang.srt.utils import is_hpu
+
+            if is_hpu():
+                # The lazy frontend frees a replaced parameter only when its graph runs, so without a flush
+                # per module each layer's w13 repack (2160 MB at TP2) stays resident until the last one fails.
+                from sglang.srt.hardware_backend.hpu.lazy import flush_lazy_graph
+
+                flush_lazy_graph()
+                torch.hpu.synchronize()
 
     @staticmethod
     def restore_weights_before_loading(model, target_device):

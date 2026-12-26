@@ -525,6 +525,35 @@ class SamplingParams:
         return None
 
     @classmethod
+    def image_requests_refusal(cls) -> str | None:
+        """Why this server cannot serve /v1/images/generations at all (None: it can)."""
+        return None
+
+    @classmethod
+    def lower_image_request_to_video(cls, request: Any) -> dict[str, Any] | None:
+        """A /v1/videos request body that renders this /v1/images/generations request, or None.
+
+        A model that renders images through its video path (admission, queue, final-output validation)
+        returns the body; ``None`` keeps the plain image path. Raise ``ValueError`` for a request the model
+        cannot serve.
+        """
+        del request
+        return None
+
+    @classmethod
+    def image_edits_refusal(cls) -> str | None:
+        """Why /v1/images/edits cannot serve this model, or None when it can."""
+        return None
+
+    @classmethod
+    def image_response_usage(
+        cls, *, prompt: str, image_sizes: list[tuple[int, int]]
+    ) -> dict[str, Any] | None:
+        """Model-defined usage of a video-path images response, or None to report none."""
+        del prompt, image_sizes
+        return None
+
+    @classmethod
     def lower_video_request_kwargs(
         cls,
         request: Any,
@@ -554,7 +583,7 @@ class SamplingParams:
         """Resolve model-specific facts for one synthetic warmup request."""
         del req, server_args
 
-    def project_video_queued_job_fields(self, req: Any) -> dict[str, str]:
+    def project_video_queued_job_fields(self, req: Any) -> dict[str, Any]:
         """Return model-resolved fields to publish with the queued video job."""
         del req
         return {}

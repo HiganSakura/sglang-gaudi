@@ -103,6 +103,10 @@ ROTARY_EMBED_CLASSES = {
 # === Vision Encoder === #
 FLASHINFER_WORKSPACE_SIZE_BYTES = 128 * 1024 * 1024
 
+# Query rows VisionSdpaAttention scores at once within an image. A full 5760-patch image held
+# 2.0 GiB of FP32 scores (16 heads); 1024 rows bound that to ~0.36 GiB. Arbitrary otherwise.
+VISION_QUERY_BLOCK = 1024
+
 # Batch buckets for cuDNN graph caching - graphs are cached per bucket size
 # This avoids creating a new graph for each unique batch size at runtime
 BATCH_BUCKETS = [8, 16, 32, 64]
@@ -369,6 +373,88 @@ class VisionSdpaAttention(nn.Module):
 
         return self._generate_mask_cache(s, flatten_batch, cu_seqlens_tuple)
 
+    def _attend(
+        self,
+        *,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        attention_mask: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        # q, k, v and the result: [b, h, s, head_size]; attention_mask None attends everywhere.
+        if not self.softmax_in_single_precision:
+            return F.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                attn_mask=attention_mask,
+                dropout_p=self.dropout,
+                is_causal=False,
+                scale=self.scale,
+            )
+        attn_weights = torch.matmul(q, rearrange(k, "b h s d -> b h d s")) * self.scale
+        if attention_mask is not None:
+            attn_weights = attn_weights + (~attention_mask) * torch.finfo(q.dtype).min
+        attn_weights = nn.functional.softmax(
+            attn_weights, dim=-1, dtype=torch.float32
+        ).to(q.dtype)
+        attn_weights = nn.functional.dropout(
+            attn_weights, p=self.dropout, training=False
+        )
+        return torch.matmul(attn_weights, v)
+
+    def _attend_packed(
+        self,
+        *,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+    ) -> torch.Tensor:
+        # Packed segments (one per image) attend only within themselves, so each is attended alone:
+        # the [s, s] mask and weights of the whole pack grow with the square of all its patches
+        # (a 2880x1800 image alone is 20160 patches: 12.4 GB of bf16 weights for 16 heads).
+        bounds = cu_seqlens.cpu().tolist()
+        if bounds[0] != 0 or bounds[-1] != q.shape[2]:
+            raise ValueError(
+                f"cu_seqlens {bounds[0]}..{bounds[-1]} does not cover the {q.shape[2]} packed positions"
+            )
+        segments = [
+            self._attend_segment(
+                q=q[:, :, start:end], k=k[:, :, start:end], v=v[:, :, start:end]
+            )
+            for start, end in zip(bounds[:-1], bounds[1:])
+        ]
+        return segments[0] if len(segments) == 1 else torch.cat(segments, dim=2)
+
+    def _attend_segment(
+        self, *, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+    ) -> torch.Tensor:
+        # Query blocks give the same output (each softmax row is independent); the weights held at
+        # once are [b, h, VISION_QUERY_BLOCK, s] instead of [b, h, s, s].
+        length = q.shape[2]
+        if length <= VISION_QUERY_BLOCK:
+            return self._attend(q=q, k=k, v=v, attention_mask=None)
+        # Contiguous operands: q, k, v are transposed views here, and a slice of one is not.
+        k = k.contiguous()
+        v = v.contiguous()
+        blocks = []
+        for start in range(0, length, VISION_QUERY_BLOCK):
+            blocks.append(
+                self._attend(
+                    q=q[:, :, start : start + VISION_QUERY_BLOCK].contiguous(),
+                    k=k,
+                    v=v,
+                    attention_mask=None,
+                )
+            )
+            if q.device.type == "hpu":
+                # The eager pipeline queues every block before any finishes, keeping all their weights alive:
+                # measured 4.8 GiB for a 5760-patch image unsynced vs ~1 GiB a block. Keyed on the tensors'
+                # device: a CPU caller on a Gaudi host must not open a device.
+                torch.hpu.synchronize()
+        return torch.cat(blocks, dim=2)
+
     def forward(
         self,
         q: torch.Tensor,
@@ -392,51 +478,24 @@ class VisionSdpaAttention(nn.Module):
 
         s = q.shape[0] // bsz
 
-        # [b, 1, s, s]
-        if attention_mask is None:
-            attention_mask = self.generate_patch_attention_mask(
-                s, cu_seqlens, flatten_batch=self.flatten_batch
-            )
-
-        if attention_mask is None:
-            if self.softmax_in_single_precision:
-                raise RuntimeError("Empty attention mask")
-        else:
-            attention_mask = attention_mask.to(device=q.device)
-
         q = q.reshape(bsz, s, self.num_heads, self.head_size).transpose(1, 2)
         k = k.reshape(bsz, s, self.num_kv_heads, self.head_size).transpose(1, 2)
         v = v.reshape(bsz, s, self.num_kv_heads, self.head_size).transpose(1, 2)
 
-        if self.softmax_in_single_precision:
-            k = rearrange(k, "b h s d -> b h d s")
-            attn_weights = torch.matmul(q, k) * self.scale
-            del k
-            # masking
-            attention_mask = (~attention_mask) * torch.finfo(q.dtype).min
-            attn_weights = attn_weights + attention_mask
-            del attention_mask
-            # full-precision
-            attn_weights = nn.functional.softmax(
-                attn_weights, dim=-1, dtype=torch.float32
-            ).to(q.dtype)
-            attn_weights = nn.functional.dropout(
-                attn_weights, p=self.dropout, training=False
-            )
-            output = torch.matmul(attn_weights, v)
-            del attn_weights, v
+        if self.flatten_batch and attention_mask is None and cu_seqlens is not None:
+            output = self._attend_packed(q=q, k=k, v=v, cu_seqlens=cu_seqlens)
         else:
-            # SDPA
-            # [b, h, s, head_size]
-            output = F.scaled_dot_product_attention(
-                q,
-                k,
-                v,
-                attn_mask=attention_mask,
-                dropout_p=self.dropout,
-                is_causal=False,
-                scale=self.scale,
-            )
+            # [b, 1, s, s]
+            if attention_mask is None:
+                attention_mask = self.generate_patch_attention_mask(
+                    s, cu_seqlens, flatten_batch=self.flatten_batch
+                )
+            if attention_mask is None:
+                if self.softmax_in_single_precision:
+                    raise RuntimeError("Empty attention mask")
+            else:
+                attention_mask = attention_mask.to(device=q.device)
+            output = self._attend(q=q, k=k, v=v, attention_mask=attention_mask)
 
         # [b, h, s, head_size] --> [b * s, h, head_size]
         output = output.transpose(1, 2).reshape(bsz * s, self.num_heads, self.head_size)

@@ -39,6 +39,7 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.utils import is_hip
+from sglang.srt.utils.async_probe import assert_on_device
 
 logger = logging.getLogger(__name__)
 
@@ -463,11 +464,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         """Compact per-row block ranges into ``capacity`` write entries,
         a shape-derived bound (no sync); padding writes the inert reserved slot 0."""
         device = token_slot_table.device
-        # The table width is a host-side bound;
-        # assert on device so a short table fails loudly without a sync.
-        torch._assert_async(
-            (end_blocks * compress_ratio <= token_slot_table.shape[1]).all()
-        )
         counts = (end_blocks - start_blocks).clamp_min(0)
         ends = torch.cumsum(counts, 0)
         starts = ends - counts
@@ -505,6 +501,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         ratio = self.token_to_kv_pool.qsa_compress_ratio
         lengths = sequence_lengths.long()
         end_blocks = lengths // ratio
+        # The table width is a host-side bound;
+        # assert on device so a short table fails loudly without a sync.
+        assert_on_device((end_blocks * ratio <= token_slot_table.shape[1]).all())
         if forward_batch.forward_mode.is_decode() or speculative_paged:
             # A paged row compresses exactly the block its length completes;
             # its members come from the per-request pending ring.
@@ -524,7 +523,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         # Prefix sharing is page-granular and the page is a ratio
         # multiple, so a matched prefix always covers whole groups. A
         # misaligned prefix would leave a shared group half-written.
-        torch._assert_async((prefix_lens % ratio == 0).all())
+        assert_on_device((prefix_lens % ratio == 0).all())
         # Each row spans at most ceil(extend_len / ratio) blocks, so the
         # token count and row count bound the plan without a sync.
         capacity = int(forward_batch.input_ids.numel()) // ratio + int(lengths.numel())
@@ -1637,7 +1636,9 @@ class QwenSparseMultiStepDraftBackend:
 
     needs_cpu_seq_lens: bool = False
 
-    def __init__(self, model_runner, topk: int, speculative_num_steps: int):
+    def __init__(
+        self, model_runner, topk: int, speculative_num_steps: int, backend_cls=None
+    ):
         if topk != 1:
             raise NotImplementedError(
                 "Qwen4-Exp QSA MTP currently supports speculative_eagle_topk=1"
@@ -1645,9 +1646,11 @@ class QwenSparseMultiStepDraftBackend:
         self.model_runner = model_runner
         self.topk = topk
         self.speculative_num_steps = speculative_num_steps
+        backend_cls = backend_cls or QwenSparseAttnBackend
+        # A backend that plans from host lengths (Gaudi's compiled draft step) needs the scheduler's mirror.
+        self.needs_cpu_seq_lens = getattr(backend_cls, "needs_cpu_seq_lens", False)
         self.attn_backends = [
-            QwenSparseAttnBackend(model_runner)
-            for _ in range(speculative_num_steps - 1)
+            backend_cls(model_runner) for _ in range(speculative_num_steps - 1)
         ]
 
     @staticmethod

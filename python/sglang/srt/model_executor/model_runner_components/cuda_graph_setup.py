@@ -414,6 +414,22 @@ def capture_cuda_graphs(
             current_platform.is_out_of_tree() and current_platform.support_cuda_graph()
         ):
             decode = capture_decode_graph(model_runner=model_runner)
+        else:
+            # Falling through here used to leave ``decode.runner`` as the
+            # ``None`` the initialiser above set, so a deployment that asked for
+            # device graphs silently ran without them -- neither captured nor
+            # the eager runner. That is not a fallback, it is a missing phase,
+            # and it is invisible from the outside: the server serves, the
+            # numbers are just worse, and nothing names the cause. Refuse it.
+            raise RuntimeError(
+                f"device graph capture was requested for device "
+                f"{model_runner.device!r}, but no capture path exists for it: "
+                f"current_platform.support_cuda_graph() is "
+                f"{current_platform.support_cuda_graph()} and "
+                f"is_out_of_tree() is {current_platform.is_out_of_tree()}. "
+                f"Pass --disable-cuda-graph to state that this deployment runs "
+                f"host-dispatched, or provide a graph runner for this platform."
+            )
     else:
         decode = GraphCapture(
             runner=eager_runner,
@@ -480,6 +496,20 @@ def capture_prefill_graph(
         # Prefill cuda graph disabled: route eager prefill through the
         # EagerRunner (its can_run_graph returns False, so _forward_raw's
         # extend branch falls through to the eager path).
+        if not model_runner.is_draft_worker:
+            return result(eager_runner)
+        return result(None)
+
+    # Gaudi/HPU does not implement graph capture or replay (see the HPU
+    # contract under hardware_backend/hpu/). The config cascade already
+    # resolves HPU prefill to 'disabled'; this is the runtime backstop for an
+    # explicitly supplied prefill backend, so the contract is enforced here
+    # rather than resting on the capture size being unset.
+    if current_platform.is_hpu():
+        logger.warning(
+            "Disable prefill CUDA graph because HPU does not support graph "
+            "capture/replay."
+        )
         if not model_runner.is_draft_worker:
             return result(eager_runner)
         return result(None)

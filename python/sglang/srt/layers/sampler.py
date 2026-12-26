@@ -28,6 +28,7 @@ from sglang.srt.utils.common import (
     is_cuda,
     is_gfx1250_supported,
     is_hip,
+    is_hpu,
     is_musa,
     is_npu,
 )
@@ -51,6 +52,7 @@ if is_musa():
     )
 
 _is_hip = is_hip()
+_is_hpu = is_hpu()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
 if _use_aiter:
     from aiter import greedy_sample as _aiter_greedy_sample
@@ -160,6 +162,9 @@ class Sampler(nn.Module):
             positions: The positions of the tokens in the sequence. Used for deterministic sampling
                 to get the unique seed for each position.
         """
+        if logits_output.greedy_token_ids is not None:
+            # Selected inside the model for a plain greedy batch (``dsv4/step_head.serves``); there are no logits.
+            return logits_output.greedy_token_ids
         logits = logits_output.next_token_logits
         _trace_e2e_sampler(
             "forward_enter",
@@ -242,6 +247,21 @@ class Sampler(nn.Module):
                 )
                 if return_logprob and not SGLANG_RETURN_ORIGINAL_LOGPROB:
                     logprobs = logprobs_via_logsoftmax_kernel
+            elif (
+                _is_hpu
+                and not return_logprob
+                and not return_sampling_mask
+                and sampling_info.sampling_seed is None
+                and self.rl_on_policy_target is None
+            ):
+                # Gaudi, only the token wanted: one compiled graph with a host-drawn uniform
+                # (hardware_backend/hpu/sampling.py). Logprobs, seeded draws and sampling masks take the standard path
+                # below (the full vocabulary's probabilities, the seeded hash).
+                from sglang.srt.hardware_backend.hpu import sampling as hpu_sampling
+
+                batch_next_token_ids = hpu_sampling.sample(
+                    logits, sampling_info, _top_k_candidates(sampling_info)
+                )
             else:
                 # Standard path: do softmax and sample from probs.
                 logits.div_(sampling_info.temperatures)
@@ -443,6 +463,7 @@ class Sampler(nn.Module):
                     sampling_info.sampling_seed,
                     positions,
                     return_filtered_probs=return_sampling_mask,
+                    candidates=_top_k_candidates(sampling_info),
                 )
                 if return_sampling_mask:
                     (
@@ -742,6 +763,23 @@ def create_sampler(backend: Optional[str] = None) -> "Sampler":
     )
 
 
+# The most candidates a top-k-bounded batch ranks (``top_k_top_p_min_p_sampling_from_probs_torch``'s ``candidates``).
+_TOP_K_CANDIDATES_MAX = 1024
+
+
+def _top_k_candidates(sampling_info: SamplingBatchInfo) -> Optional[int]:
+    """How many candidates the torch sampler ranks for this batch: the largest top-k rounded up to a power of two
+    (at least 16, so few distinct shapes), when every row's top-k is between 1 and ``_TOP_K_CANDIDATES_MAX``; None
+    (rank the whole vocabulary) when a row has no top-k or a larger one. Exact either way: entries past a row's top-k
+    are dropped before top-p and min-p."""
+    if not sampling_info.npu_top_k_top_p_eligible:
+        return None
+    largest = max(int(sampling_info.max_sampled_top_k), 1)
+    if largest > _TOP_K_CANDIDATES_MAX:
+        return None
+    return min(max(16, 1 << (largest - 1).bit_length()), sampling_info.vocab_size)
+
+
 def top_k_top_p_min_p_sampling_from_probs_torch(
     probs: torch.Tensor,
     top_ks: torch.Tensor,
@@ -752,23 +790,33 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
     positions: torch.Tensor,
     *,
     return_filtered_probs: bool = False,
+    candidates: Optional[int] = None,
 ):
     """
     A top-k, top-p and min-p sampling implementation with native pytorch operations.
     When sampling_seed is not None, deterministic inference will be enabled, it will sample
     with the sampling_seed of each request.
 
+    ``candidates``: every row's top-k is at most this (``_top_k_candidates``), so only the best ``candidates``
+    probabilities are ranked (a top-k) instead of the whole vocabulary (a sort); the kept set, its top-p cumulative
+    sums and the draw are the same. Without it, the full sort.
+
     By default, returns only sampled token IDs. With return_filtered_probs=True,
     also returns the actual filtered weights, their token-ID permutation, and
     the selected weights.
     """
-    probs_sort, probs_idx = probs.sort(dim=-1, descending=True)
+    if candidates is None:
+        probs_sort, probs_idx = probs.sort(dim=-1, descending=True)
+    else:
+        probs_sort, probs_idx = probs.topk(candidates, dim=-1, sorted=True)
     probs_sum = torch.cumsum(probs_sort, dim=-1)
-    probs_sort[
-        torch.arange(0, probs.shape[-1], device=probs.device).view(1, -1)
-        >= top_ks.view(-1, 1)
-    ] = 0.0
-    probs_sort[(probs_sum - probs_sort) > top_ps.view(-1, 1)] = 0.0
+    # masked_fill_, not boolean-index assignment: the latter is a data-dependent index_put (a host sync on Gaudi).
+    probs_sort.masked_fill_(
+        torch.arange(0, probs_sort.shape[-1], device=probs.device).view(1, -1)
+        >= top_ks.view(-1, 1),
+        0.0,
+    )
+    probs_sort.masked_fill_((probs_sum - probs_sort) > top_ps.view(-1, 1), 0.0)
 
     if need_min_p_sampling:
         # TODO: probs_sort should be re-normalized for the use of multinomial_with_seed
@@ -776,7 +824,7 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
             "With sampling seed, multinomial_with_seed will provide wrong results"
         )
         min_p_thresholds = probs_sort[:, 0] * min_ps
-        probs_sort[probs_sort < min_p_thresholds.view(-1, 1)] = 0.0
+        probs_sort.masked_fill_(probs_sort < min_p_thresholds.view(-1, 1), 0.0)
 
     if sampling_seed is None:
         sampled_index = torch.multinomial(probs_sort, num_samples=1)

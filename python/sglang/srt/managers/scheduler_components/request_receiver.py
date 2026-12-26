@@ -41,6 +41,7 @@ from sglang.srt.observability.scheduler_stage_metrics import (
 from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel
 from sglang.srt.utils import (
     broadcast_pyobj,
+    is_hpu,
     point_to_point_pyobj,
 )
 
@@ -54,6 +55,7 @@ if TYPE_CHECKING:
     )
 
 logger = logging.getLogger(__name__)
+_is_hpu = is_hpu()
 
 
 @dataclass(kw_only=True, slots=True, frozen=True)
@@ -104,7 +106,6 @@ class SchedulerRequestReceiver:
 
         if self.input_blocker is not None:
             recv_reqs = self.input_blocker.handle(recv_reqs)
-
         recv_reqs = self._broadcast_reqs_across_ranks(recv_reqs, local_reqs)
 
         if get_parallel().pp_rank == 0:
@@ -208,12 +209,17 @@ class SchedulerRequestReceiver:
             if recv_reqs is not None:
                 recv_reqs = [*recv_reqs, *local_reqs]
             if get_parallel().tp_size != 1:
-                recv_reqs = broadcast_pyobj(
-                    recv_reqs,
-                    self.tp_group.rank,
-                    self.tp_cpu_group,
-                    src=self.tp_group.ranks[0],
-                )
+                if _is_hpu and getattr(self.tp_group, "mq_broadcaster", None) is not None:
+                    # The TP group's shared-memory queue: the gloo broadcast of a (usually empty) list cost
+                    # ~0.26 ms an iteration on Gaudi, on the first stage's critical path (SERVING_PERFORMANCE.md 411).
+                    recv_reqs = self.tp_group.broadcast_object(recv_reqs or [])
+                else:
+                    recv_reqs = broadcast_pyobj(
+                        recv_reqs,
+                        self.tp_group.rank,
+                        self.tp_cpu_group,
+                        src=self.tp_group.ranks[0],
+                    )
         return recv_reqs
 
     def unwrap_pickle_wrapper(self, recv_reqs: Optional[List]) -> None:

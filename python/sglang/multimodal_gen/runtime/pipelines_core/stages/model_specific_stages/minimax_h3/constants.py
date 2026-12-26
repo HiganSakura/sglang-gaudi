@@ -27,8 +27,13 @@ MINIMAX_H3_REFERENCE_VIDEO_ROWS_EXTRA_KEY = "minimax_h3_reference_video_rows"
 MINIMAX_H3_PREPARED_REFERENCE_VIDEO_EXTRA_KEY = "minimax_h3_prepared_reference_video"
 
 MINIMAX_H3_SUPPORTED_FPS = 24
-MINIMAX_H3_MIN_DURATION_SECONDS = 4.0
+# MiniMax releases H3 for 4-15 s. Shorter clips are what the frame alignment allows (17n+5 frames: 1 s rounds up
+# to 39 frames, 1.625 s; 2 s to 56; 3 s to 73), served on Gaudi from 1 s (devtools/hpu/README.md, MiniMax-H3).
+MINIMAX_H3_MIN_DURATION_SECONDS = 1.0
 MINIMAX_H3_MAX_DURATION_SECONDS = 15.0
+# output_mode="still": the shortest clip the 17n+5 alignment allows (two latent frames); the picture is frame 0.
+MINIMAX_H3_OUTPUT_MODE_STILL = "still"
+MINIMAX_H3_STILL_FRAME_COUNT = 5
 
 # The short edge every published MiniMax recipe and every reference output uses.
 # The shape math itself is generic -- it scales the requested short edge by the

@@ -42,6 +42,9 @@ def test_video_job_uses_served_model_name_unless_requested():
         height=512,
         num_frames=49,
         fps=24,
+        quality="lossless",
+        enable_spectrum=False,
+        enable_cache_dit=None,
         output_file_path=lambda: "/tmp/output.mp4",
     )
     request = VideoGenerationsRequest(prompt="test")

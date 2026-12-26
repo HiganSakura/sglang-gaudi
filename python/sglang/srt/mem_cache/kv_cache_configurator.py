@@ -89,6 +89,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     max_speculative_num_draft_tokens,
     pre_capture_activation_reserve_mb,
+    requests_pin_mamba_states,
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -98,6 +99,7 @@ from sglang.srt.utils.common import (
     get_device_memory_capacity,
     is_float4_e2m1fn_x2,
     is_hip,
+    is_hpu,
     is_npu,
 )
 
@@ -131,6 +133,23 @@ def _get_dsv4_compress_state_dtypes() -> tuple[torch.dtype, torch.dtype]:
 
 
 _is_npu = is_npu()
+_is_hpu = is_hpu()
+
+
+def _paged_token_to_kv_allocator_cls() -> type:
+    """Paged KV allocator for the current platform.
+
+    ``PagedTokenToKVPoolAllocator`` allocates through the CUDA Triton kernels,
+    which Gaudi does not have, so HPU configs must use the device-agnostic
+    allocator instead of silently selecting the CUDA one.
+    """
+    if _is_hpu:
+        from sglang.srt.hardware_backend.hpu.allocator_hpu import (
+            HPUPagedTokenToKVPoolAllocator,
+        )
+
+        return HPUPagedTokenToKVPoolAllocator
+    return PagedTokenToKVPoolAllocator
 
 
 def unified_fp8_for_dsv4_pool(*, is_draft_worker: bool, spec_algorithm) -> bool:
@@ -253,6 +272,38 @@ class _PoolSizes(msgspec.Struct, frozen=True, kw_only=True):
     c128_state_dtype: Optional[torch.dtype]
     unified_memory_pool_bytes: Optional[int] = None
     unified_total_bytes: Optional[int] = None
+
+
+def expert_resident_reservation_gb(
+    *,
+    dp_size: int,
+    configured_gb: float | None = None,
+    expert_bytes: int = 20_000_000,
+    layers: int = 40,
+    experts_per_layer: int = 384,
+) -> float:
+    """The HBM the DP-X expert cache claims before the KV pool is sized.
+
+    The cache and the pool are one device budget: the resident experts are weights the card must hold and the pool is
+    what is left, so the residency has to be charged before the pool is sized or the two compete for the same bytes -
+    the failure the PP reservation used to record here (SERVING_PERFORMANCE.md 257-258), in the same shape.  DP-X is
+    the only layout the launcher accepts, so this reservation replaces that one rather than sitting beside it.
+
+    ``dp_size`` is the replica count from ``SGLANG_HPU_DSV41_DP_SIZE``; 1 means the single-replica path and claims
+    nothing, which is what keeps it unchanged.  A request for more than the whole expert set is clamped to the set:
+    the cache cannot hold more than the card could, and clamping keeps the solver's arithmetic honest.
+    """
+    if dp_size <= 1:
+        return 0.0
+    value = (
+        envs.SGLANG_HPU_DSV41_EXPERT_RESIDENT_GB.get()
+        if configured_gb is None
+        else float(configured_gb)
+    )
+    if value <= 0:
+        return 0.0
+    whole_set_gb = layers * experts_per_layer * expert_bytes / 1e9
+    return float(min(value, whole_set_gb))
 
 
 @dataclass(slots=True, kw_only=True)
@@ -1337,7 +1388,7 @@ class KVCacheConfigurator:
         req_to_token_pool: ReqToTokenPool,
     ) -> KVCache:
         swa_page_size = get_schedule().page_size
-        if not _is_npu:
+        if not (_is_npu or _is_hpu):
             assert swa_page_size == 256, "In paged swa mode, page_size must be 256."
 
         if self.is_draft_worker:
@@ -1364,6 +1415,18 @@ class KVCacheConfigurator:
 
             pool_cls = DSV4NPUTokenToKVPool
             kv_layout_kwargs = {}
+        elif _is_hpu:
+            # HPU reuses the generic pool; only the layout selection differs
+            # (Gaudi has no SM100 gate for the V4.1 packed layouts).
+            from sglang.srt.hardware_backend.hpu.dsv4.layout import (
+                select_hpu_dsv4_kv_layout,
+            )
+
+            pool_cls = DeepSeekV4TokenToKVPool
+            kv_layout, compressed_kv_layout = select_hpu_dsv4_kv_layout()
+            kv_layout_kwargs = dict(
+                kv_layout=kv_layout, compressed_kv_layout=compressed_kv_layout
+            )
         else:
             pool_cls = DeepSeekV4TokenToKVPool
             kv_layout, compressed_kv_layout = select_dsv4_kv_layout()
@@ -2059,7 +2122,7 @@ class KVCacheConfigurator:
                     isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
                     and not token_to_kv_pool.needs_paged_swa_allocator
                 ):
-                    token_to_kv_pool_allocator = PagedTokenToKVPoolAllocator(
+                    token_to_kv_pool_allocator = _paged_token_to_kv_allocator_cls()(
                         sizes.full_max_total_num_tokens,
                         page_size=get_schedule().page_size,
                         dtype=self.kv_cache_dtype,
@@ -2114,7 +2177,7 @@ class KVCacheConfigurator:
                             need_sort=need_sort,
                         )
                     else:
-                        token_to_kv_pool_allocator = PagedTokenToKVPoolAllocator(
+                        token_to_kv_pool_allocator = _paged_token_to_kv_allocator_cls()(
                             sizes.max_total_num_tokens * get_parallel().attn_dcp_size,
                             page_size=get_schedule().page_size
                             * get_parallel().attn_dcp_size,
@@ -2205,7 +2268,30 @@ class KVCacheConfigurator:
             is_multimodal=self.model_config.is_multimodal,
             mm_feature_transport=get_mm().mm_feature_transport,
         )
-        rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
+        # The DP-X expert cache is charged here, before the pool is sized: its pages are weights the card must
+        # hold, and sized the other way round the two compete for the same bytes (SERVING_PERFORMANCE.md 257-258,
+        # EXPERT_RESIDENCY_PLAN.md 2).  The reservation is 0 unless the DP-X layout is selected, so the
+        # single-replica path is unchanged.
+        expert_reserve_gb = expert_resident_reservation_gb(
+            dp_size=envs.SGLANG_HPU_DSV41_DP_SIZE.get()
+        )
+        rest_memory = (
+            available_gpu_memory - slack_gb - mm_reservation_gb - expert_reserve_gb
+        )
+        if __import__("os").environ.get("SGLANG_HPU_DSV41_TRACE_MEM") == "1":
+            # The numbers this solver believes, so the next failure can be compared against the device
+            # rather than reasoned about (SERVING_PERFORMANCE.md 257-258).
+            print(
+                "[kv] avail=%.2f slack=%.2f mm=%.2f experts=%.2f rest=%.2f GiB"
+                % (
+                    available_gpu_memory,
+                    slack_gb,
+                    mm_reservation_gb,
+                    expert_reserve_gb,
+                    rest_memory,
+                ),
+                flush=True,
+            )
         if self.mambaish_config is not None:
             rest_memory = self._handle_max_mamba_cache(rest_memory)
 
@@ -2306,8 +2392,13 @@ class KVCacheConfigurator:
 
         capped_by_mamba = False
         if self.mambaish_config is not None:
-            ratio = self._calculate_mamba_ratio()
-            mamba_cap = get_schedule().max_mamba_cache_size // ratio
+            if requests_pin_mamba_states():
+                ratio = self._calculate_mamba_ratio()
+                mamba_cap = get_schedule().max_mamba_cache_size // ratio
+            else:
+                # A running request holds only its own slot; a prefill's checkpoint copy takes one more.
+                ratio = 1
+                mamba_cap = get_schedule().max_mamba_cache_size - 1
             if mamba_cap < max_num_reqs:
                 capped_by_mamba = True
                 logger.warning(
@@ -2427,6 +2518,8 @@ class KVCacheConfigurator:
         )
 
         has_spec_dec = not self.spec_algorithm.is_none()
+        from sglang.srt.hardware_backend.hpu.spec_state import aot_owns_verify_state
+
         # ReplaySSM drops the per-step intermediate_ssm scratch, so its mamba budget
         # no longer reserves the (1 + D/ratio) intermediate factor -- the whole
         # budget goes to persistent slots (K sized like non-spec), which is how the
@@ -2469,7 +2562,7 @@ class KVCacheConfigurator:
             # Reserve intermediate memory based on capped max_num_reqs (+1: the
             # pool's padding slot, see memory_pool.py). Skipped under replayssm
             # (no intermediate_ssm allocated).
-            if has_spec_dec and not replayssm_active:
+            if has_spec_dec and not replayssm_active and not aot_owns_verify_state():
                 ratio = self._calculate_mamba_ratio()
                 capped_reqs = min(
                     get_schedule().max_running_requests // self.attn_dp_size,
@@ -2493,7 +2586,7 @@ class KVCacheConfigurator:
             )
             # Reserve intermediate memory based on capped max_num_reqs (+1: the
             # pool's padding slot). Skipped under replayssm.
-            if has_spec_dec and not replayssm_active:
+            if has_spec_dec and not replayssm_active and not aot_owns_verify_state():
                 intermediate_size = (
                     stage_per_req
                     * (get_schedule().max_mamba_cache_size + 1)
@@ -2515,7 +2608,7 @@ class KVCacheConfigurator:
             )
             mamba_budget_bytes = mamba_budget * (1 << 30)
 
-            if has_spec_dec and not replayssm_active:
+            if has_spec_dec and not replayssm_active and not aot_owns_verify_state():
                 ratio = self._calculate_mamba_ratio()
                 D = get_spec().speculative_num_draft_tokens
                 # Joint solve: main_state + intermediate = mamba_budget

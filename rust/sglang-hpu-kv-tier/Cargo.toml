@@ -1,0 +1,31 @@
+[package]
+name = "sglang-hpu-kv-tier"
+version = "0.1.0"
+edition = "2024"
+description = "Disk tier of the hierarchical KV cache on Gaudi hosts: page rows of the host pools in record files on local SSD"
+license = "Apache-2.0"
+repository = "https://github.com/sgl-project/sglang"
+
+# Its own workspace, like sglang-hpu-moe: built on the Gaudi host by devtools/hpu/build_kv_tier.sh.
+[workspace]
+
+[package.metadata.sglang]
+python-module = "sglang.srt.hardware_backend.hpu._kv_tier"
+features = ["python"]
+
+[lib]
+name = "sglang_hpu_kv_tier"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+python = ["dep:pyo3"]
+
+[dependencies]
+libc = "0.2"
+pyo3 = { version = "0.29.0", features = ["extension-module"], optional = true }
+rayon = "1.10"
+sha2 = "0.10"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

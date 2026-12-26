@@ -122,6 +122,7 @@ from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
     is_hip,
+    is_hpu,
     is_npu,
     is_xpu,
     make_layers,
@@ -134,9 +135,14 @@ logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
 _is_npu = is_npu()
 _is_cpu = is_cpu()
+_is_hpu = is_hpu()
 _is_gfx95 = is_gfx95_supported()
 _is_hip = is_hip()
-_QWEN3_5_MOE_TEXT_MODEL_TYPES = ("qwen3_5_moe_text", "qwen4_exp_text")
+_QWEN3_5_MOE_TEXT_MODEL_TYPES = (
+    "qwen3_5_moe_text",
+    "qwen4_exp_text",
+    "qwen4_moe_text",
+)
 # qwen4_exp shares these classes, but the ROCm packed path is Qwen3.5-only.
 _QWEN3_5_ROCM_PACKED_MODEL_TYPES = ("qwen3_5_text", "qwen3_5_moe_text")
 _is_xpu = is_xpu()
@@ -245,6 +251,15 @@ if _is_cpu:
     fused_qkvzba_split_reshape_cat_contiguous = (
         torch.ops.sgl_kernel.fused_qkvzba_split_reshape_cat_contiguous_cpu
     )
+
+if _is_hpu:
+
+    def fused_sigmoid_mul(x, gate, inplace=True):
+        gated = x * torch.sigmoid(gate.reshape(x.shape))
+        if inplace:
+            return x.copy_(gated)
+        return gated
+
 
 if _is_npu:
     from sgl_kernel_npu.activation.fused_sigmoid_mul import (
@@ -460,7 +475,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             eps=self.layer_norm_epsilon,
             group_size=None,
             norm_before_gate=True,
-            device=torch.get_device_module().current_device(),
             dtype=torch.get_default_dtype(),
             **(
                 {"activation": self.output_gate_type}
@@ -942,6 +956,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         2. Core attention (custom op)
         3. Output projection
         """
+        if _is_hpu:
+            mixed_qkv, z, b, a = self.hpu_project(hidden_states)
+            core_attn_out = self.attn(forward_batch, mixed_qkv=mixed_qkv, a=a, b=b)
+            return self.hpu_output(core_attn_out, z)
         projected_states_qkvz, projected_states_ba = self._forward_input_proj(
             hidden_states
         )
@@ -1048,6 +1066,26 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
 
         output, _ = self.out_proj(core_attn_out)
+        return output
+
+    def hpu_project(self, hidden_states: torch.Tensor):
+        """Input projection to the backend's (mixed_qkv, z, b, a); tensors only, so Gaudi compiles it."""
+        projected_states_qkvz, projected_states_ba = self._forward_input_proj(
+            hidden_states
+        )
+        query, key, value, z, b, a = self.fix_query_key_value_ordering(
+            projected_states_qkvz, projected_states_ba
+        )
+        query, key, value = (x.reshape(x.shape[0], -1) for x in (query, key, value))
+        return torch.cat((query, key, value), dim=-1), z, b.contiguous(), a.contiguous()
+
+    def hpu_output(self, core_attn_out: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+        """Gated norm and output projection; tensors only, so Gaudi compiles it."""
+        z_shape = z.shape
+        core_attn_out = self.norm(
+            core_attn_out.reshape(-1, core_attn_out.shape[-1]), z.reshape(-1, z.shape[-1])
+        )
+        output, _ = self.out_proj(core_attn_out.reshape(z_shape[0], -1))
         return output
 
 
@@ -1515,6 +1553,9 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         """Full attention forward pass."""
+        if _is_hpu:
+            q, k, v, gate = self.forward_prepare_native(positions, hidden_states)
+            return self.hpu_attention_output(self.attn(q, k, v, forward_batch), gate)
         q, k, v, gate = self._prepare_qkv_gate(
             positions=positions,
             hidden_states=hidden_states,
@@ -1530,6 +1571,13 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                 gate_val = gate.reshape(gate.shape[0], -1) if gate.ndim == 3 else gate
                 attn_output = npu_fused_sigmoid_mul(attn_output, gate_val.contiguous())
 
+        output, _ = self.o_proj(attn_output)
+        return output
+
+    def hpu_attention_output(self, attn_output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        """Output gate and projection; tensors only, so Gaudi compiles it."""
+        if self.attn_output_gate:
+            attn_output = attn_output * torch.sigmoid(gate.reshape(attn_output.shape))
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -1574,6 +1622,26 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             else:
                 hidden_states = self.mlp(hidden_states)
         return ffn_exit.finish(hidden_states, residual)
+
+
+def _decode_step_tensors() -> tuple:
+    """The decode step's per-step tensors held by the attention backends (HPU paged plan, GDN slot indices)."""
+    from sglang.srt.model_executor.forward_context import get_attn_backend
+
+    backend = get_attn_backend()
+    plan = backend.full_attn_backend.plan
+    return (
+        plan.kv_index,
+        plan.kv_len,
+        plan.q_pos,
+        backend.linear_attn_backend.forward_metadata.mamba_cache_indices,
+    )
+
+
+def _decode_variant(args) -> tuple:
+    """A decode program per (batch, KV bucket, embeddings given): the shapes every graph of the step is built for."""
+    input_ids, _, forward_batch, input_embeds, step_tensors = args
+    return (forward_batch.batch_size, step_tensors[0].shape[1], input_embeds is None)
 
 
 ALL_DECODER_LAYER_TYPES = {
@@ -1752,6 +1820,67 @@ class Qwen3_5ForCausalLM(nn.Module):
             self.norm = PPMissingLayer()
 
         self.layers_to_capture = []
+        self._decode_replay = None
+        self._aot = None
+        if _is_hpu:
+            self._init_hpu_execution(is_nextn)
+
+    def _init_hpu_execution(self, is_nextn: bool) -> None:
+        """How the layers run on Gaudi: AOT recipes (hardware_backend/hpu/aot_model.py), else compiled at first use."""
+        # The recipes are the target model's; an MTP draft (is_nextn) runs its one layer on the PyTorch path.
+        if envs.SGLANG_HPU_QWEN38_AOT_DIR.get() is not None and not is_nextn:
+            from sglang.srt.hardware_backend.hpu.aot_model import AotModel
+
+            self._aot = AotModel(self, envs.SGLANG_HPU_QWEN38_AOT_DIR.get())
+        else:
+            self._compile_layers_for_hpu()
+
+    def _compile_layers_for_hpu(self) -> None:
+        from sglang.srt.hardware_backend.hpu.regional_compile import compile_parts, compiles
+
+        # Only tensor-in, tensor-out pieces: a part taking the ForwardBatch is guarded on that whole object every call.
+        layers = [layer for layer in self.layers if not isinstance(layer, PPMissingLayer)]
+        parts = []
+        for layer in layers:
+            parts += [(layer, ("mlp", "input_layernorm", "post_attention_layernorm"))]
+            if isinstance(layer, Qwen3_5LinearDecoderLayer):
+                parts += [(layer.linear_attn, ("hpu_project", "hpu_output"))]
+            else:
+                parts += [(layer, ("forward_prepare_native", "hpu_attention_output"))]
+        if self.pp_group.is_first_rank and self.pp_group.is_last_rank:
+            parts += [(self, ("embed_tokens", "norm"))]
+        compile_parts(parts, boundaries=(RadixAttention, RadixLinearAttention))
+        if compiles() and self.pp_group.world_size == 1:
+            from sglang.srt.hardware_backend.hpu.dsv4.step_replay import ProgramReplay
+
+            # Every launch of a decode step is a compiled graph, so the step is recorded twice per variant and from
+            # then on launched from Rust, with no Python between two launches; with SGLANG_HPU_PROGRAM_DIR set, the
+            # recorded programs are saved and later boots load them instead of compiling.
+            self._decode_replay = ProgramReplay(
+                "qwen3.5-decode",
+                self._decode_program,
+                _decode_variant,
+                self,
+                store=True,
+                report=lambda: "",
+            )
+
+    def _replay_decode(self, input_ids, positions, forward_batch, input_embeds):
+        """The decode step at its padded batch size (``hpu.decode_padding``), replayed; rows past the batch dropped."""
+        from sglang.srt.hardware_backend.hpu import decode_padding
+        from sglang.srt.model_executor.forward_context import get_attn_backend
+
+        rows = forward_batch.batch_size
+        forward_batch, input_ids, positions, input_embeds = decode_padding.pad(
+            forward_batch, input_ids, positions, input_embeds,
+            attn_backend=get_attn_backend(), size=decode_padding.bucket(rows),
+        )
+        hidden = self._decode_replay(input_ids, positions, forward_batch, input_embeds, _decode_step_tensors())
+        return hidden[:rows]
+
+    def _decode_program(self, input_ids, positions, forward_batch, input_embeds, step_tensors):
+        # step_tensors: the per-step tensors the backends read, passed so the replay re-points them each call.
+        return self._forward_layers(input_ids, positions, forward_batch, input_embeds, None, None)
 
     def _build_embed_tokens(self, config: Qwen3_5TextConfig) -> nn.Module:
         """Embedding sharding hook for models reusing this backbone."""
@@ -1800,6 +1929,40 @@ class Qwen3_5ForCausalLM(nn.Module):
         input_embeds: Optional[torch.Tensor] = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
         input_deepstack_embeds: Optional[torch.Tensor] = None,
+    ) -> Union[torch.Tensor, PPProxyTensors]:
+        # Text tokens: the multimodal wrapper's input_embeds are embed_tokens(input_ids), which the compiled steps
+        # look up themselves. A batch with image features (mm_input_embeds) has them only in input_embeds: it runs
+        # the layers below, whose prefill takes them.
+        if (
+            self._aot is not None
+            and forward_batch.mm_input_embeds is None
+            and (input_deepstack_embeds is None or input_deepstack_embeds.numel() == 0)
+        ):
+            if forward_batch.forward_mode.is_decode():
+                return self._aot.step(input_ids, positions, forward_batch)
+            # A speculative verify keeps each step's GDN state uncommitted: its own program, not prefill.
+            if forward_batch.forward_mode.is_target_verify():
+                return self._aot.verify(positions, forward_batch)
+            if forward_batch.forward_mode.is_extend():
+                return self._aot.prefill(positions, forward_batch)
+        if (
+            self._decode_replay is not None
+            and forward_batch.forward_mode.is_decode()
+            and (input_deepstack_embeds is None or input_deepstack_embeds.numel() == 0)
+        ):
+            return self._replay_decode(input_ids, positions, forward_batch, input_embeds)
+        return self._forward_layers(
+            input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors, input_deepstack_embeds
+        )
+
+    def _forward_layers(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: Optional[torch.Tensor],
+        pp_proxy_tensors: Optional[PPProxyTensors],
+        input_deepstack_embeds: Optional[torch.Tensor],
     ) -> Union[torch.Tensor, PPProxyTensors]:
         if (
             self.flashinfer_mnnvl_cutedsl_fusion is not None
@@ -2295,6 +2458,8 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
         language_model_cls=Qwen3_5ForCausalLM,
     ):
         super().__init__(config, quant_config, prefix, language_model_cls)
+        if self.model._aot is not None:
+            self.model._aot.install_lm_head(self.lm_head)
 
         rope_config = getattr(self.config, "rope_parameters", None) or getattr(
             self.config, "rope_scaling", {}

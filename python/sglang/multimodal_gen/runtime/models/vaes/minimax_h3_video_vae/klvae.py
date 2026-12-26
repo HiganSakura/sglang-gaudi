@@ -797,7 +797,9 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
                 pseudo_total_tokens = pseudo_total_tokens + pad_tokens
 
         pseudo_num_chunks = pseudo_total_tokens // self.tokens_chunk_size
-        num_chunks = pseudo_num_chunks - int(self.token_drop > 0)
+        # The shortest clip (5 frames, 2 latent frames) has no overlap window to drop:
+        # it decodes as one chunk whose tail split is empty.
+        num_chunks = max(1, pseudo_num_chunks - int(self.token_drop > 0))
 
         z_head = None
         if self.isolated_first_frame and self.frame_pre_padding == 0:

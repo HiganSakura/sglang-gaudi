@@ -50,21 +50,18 @@ def qsa_fast_topk(
             f"supported values are {supported_topk}"
         )
 
-    # CPU/reference path mirrors the CUDA operator's fixed-width, relative output.
-    output = torch.full(
-        (logits.shape[0], topk),
-        -1,
-        dtype=torch.int32,
-        device=logits.device,
-    )
-    for row in range(logits.shape[0]):
-        start = int(starts[row])
-        length = int(lengths[row])
-        width = min(length, topk)
-        if width:
-            output[row, :width] = torch.topk(
-                logits[row, start : start + length], width
-            ).indices.to(torch.int32)
+    # Fixed-width, start-relative output like the CUDA operator; -1 past a row's range.
+    # One batched top-k: a row's in-range logits are finite, so they sort ahead of the masked columns.
+    rows, keys = logits.shape
+    output = torch.full((rows, topk), -1, dtype=torch.int32, device=logits.device)
+    width = min(topk, keys)
+    if rows == 0 or width == 0:
+        return output
+    columns = torch.arange(keys, device=logits.device)
+    in_range = (columns >= starts[:, None]) & (columns < (starts + lengths)[:, None])
+    selected = torch.topk(logits.masked_fill(~in_range, -float("inf")), width, dim=1).indices
+    kept = torch.arange(width, device=logits.device) < lengths[:, None]
+    output[:, :width] = torch.where(kept, selected - starts[:, None], -1).to(torch.int32)
     return output
 
 
@@ -122,7 +119,43 @@ def torch_expand_qsa_block_indices(
     # Keep all valid entries contiguous. This is required by the FA2 packing path.
     order = torch.arange(final_topk, device=device).unsqueeze(0).expand(rows, -1)
     sort_key = torch.where(result >= 0, order, order + final_topk)
-    return result.gather(1, torch.argsort(sort_key, dim=1, stable=True)).to(torch.int32)
+    # Narrowed before the gather: Gaudi does not compile a gather of int64 data.
+    return result.to(torch.int32).gather(1, torch.argsort(sort_key, dim=1, stable=True))
+
+
+def expand_packed_qsa_block_indices(
+    block_indices: torch.Tensor,
+    query_positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    compress_ratio: int,
+    token_topk: int,
+) -> torch.Tensor:
+    """``torch_expand_qsa_block_indices`` for block indices whose valid entries precede the -1 padding and lie
+    below the row's complete groups (``qsa_fast_topk``'s output), without its sort: the open group's tokens follow
+    the last selected block directly, as in the Triton kernel."""
+    rows, block_topk = block_indices.shape
+    final_topk = token_topk + compress_ratio - 1
+    device = block_indices.device
+    blocks = block_indices.long()
+    offsets = torch.arange(compress_ratio, device=device, dtype=torch.long)
+    expanded = (blocks.unsqueeze(-1) * compress_ratio + offsets).reshape(rows, block_topk * compress_ratio)
+    expanded = torch.nn.functional.pad(expanded[:, :token_topk], (0, compress_ratio - 1), value=-1)
+    lengths = sequence_lengths.to(device=device, dtype=torch.long).unsqueeze(1)
+    selected = ((blocks >= 0).sum(dim=1, keepdim=True) * compress_ratio).clamp_max(token_topk)
+    columns = torch.arange(final_topk, device=device, dtype=torch.long).unsqueeze(0)
+    visible = query_positions.to(device=device, dtype=torch.long).unsqueeze(1) + 1
+    tail_start = torch.div(visible, compress_ratio, rounding_mode="floor") * compress_ratio
+    tail_offset = columns - selected
+    tail = tail_start + tail_offset
+    tail_valid = (
+        (tail_offset >= 0)
+        & (tail_offset < compress_ratio - 1)
+        & (tail_offset < visible - tail_start)
+        & (tail < lengths)
+    )
+    expanded_valid = (columns < selected) & (expanded < lengths)
+    result = torch.where(expanded_valid, expanded, torch.where(tail_valid, tail, -1))
+    return result.to(torch.int32)
 
 
 @triton.jit
@@ -323,6 +356,7 @@ def qsa_sparse_attention_reference(
 
 __all__ = [
     "average_pool_qsa_keys",
+    "expand_packed_qsa_block_indices",
     "expand_qsa_block_indices",
     "torch_expand_qsa_block_indices",
     "triton_expand_qsa_block_indices",

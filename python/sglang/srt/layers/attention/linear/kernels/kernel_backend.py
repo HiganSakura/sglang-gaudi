@@ -11,6 +11,9 @@ class LinearAttnKernelBase(ABC):
     """
 
     uses_state_checkpoints: bool = False
+    # extend() takes ``track_chunk_idx`` ([B], the chunk at whose start to snapshot a row's state, -1 for none) and
+    # returns the snapshots [B, *state] as its third value instead of every chunk's state.
+    snapshots_track_state: bool = False
     supports_fused_chain_verify: bool = False
     # Opt in only when target-verify kernels honor non-unit token strides.
     supports_strided_target_verify_qkv: bool = False

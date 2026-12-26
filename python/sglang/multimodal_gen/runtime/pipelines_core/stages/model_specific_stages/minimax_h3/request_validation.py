@@ -16,7 +16,9 @@ from typing import Any
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.constants import (
     MINIMAX_H3_MAX_DURATION_SECONDS,
     MINIMAX_H3_MIN_DURATION_SECONDS,
+    MINIMAX_H3_OUTPUT_MODE_STILL,
     MINIMAX_H3_RECOMMENDED_SHORT_EDGE,
+    MINIMAX_H3_STILL_FRAME_COUNT,
     MINIMAX_H3_SUPPORTED_FPS,
     warn_unverified_short_edge,
 )
@@ -77,7 +79,20 @@ def _optional_nonnegative_finite_float(value: Any, path: str) -> float | None:
     return normalized
 
 
-def _validate_target(target: Any, *, profile: MiniMaxH3TaskProfile) -> dict[str, Any]:
+def _validate_output_mode(output_mode: Any) -> bool:
+    """True for a still request; None and "decoded_files" are the clip delivery."""
+    if output_mode in (None, "decoded_files"):
+        return False
+    if output_mode == MINIMAX_H3_OUTPUT_MODE_STILL:
+        return True
+    raise ValueError(
+        f"output_mode must be 'decoded_files' or 'still', got {output_mode!r}"
+    )
+
+
+def _validate_target(
+    target: Any, *, profile: MiniMaxH3TaskProfile, still: bool
+) -> dict[str, Any]:
     path = "target"
     if not isinstance(target, Mapping):
         raise ValueError(f"{path} is required and must be an object")
@@ -99,6 +114,11 @@ def _validate_target(target: Any, *, profile: MiniMaxH3TaskProfile) -> dict[str,
             f"got {aspect_ratio!r}"
         )
     has_duration = target.get("duration_seconds") is not None
+    if still and has_duration:
+        raise ValueError(
+            f"{path}.duration_seconds is not allowed with output_mode='still': "
+            f"a still renders the fixed {MINIMAX_H3_STILL_FRAME_COUNT}-frame shape"
+        )
     if (
         profile.task in {MINIMAX_H3_TASK_T2VA, MINIMAX_H3_TASK_REF2VA}
         and aspect_ratio != "auto"
@@ -109,7 +129,7 @@ def _validate_target(target: Any, *, profile: MiniMaxH3TaskProfile) -> dict[str,
             f"one of {list(MINIMAX_H3_FINITE_ASPECT_RATIOS)!r}, got "
             f"{aspect_ratio!r}"
         )
-    if not has_duration:
+    if not has_duration and not still:
         if not profile.duration_from_audio_reference:
             raise ValueError(f"{path}.duration_seconds is required")
         # ref2va: duration may derive from a reference audio; the
@@ -284,6 +304,7 @@ def minimax_h3_validate_canonical_request(
     flow_shift: Any = None,
     audio_flow_shift: Any = None,
     seed: Any = None,
+    output_mode: Any = None,
     **_extra_kwargs: Any,
 ) -> dict[str, Any]:
     """Validate and normalize a `minimax_h3.request/v1` canonical request.
@@ -301,8 +322,9 @@ def minimax_h3_validate_canonical_request(
     profile = minimax_h3_task_profile(task_name)
     prompt_text = _require_str(prompt, "prompt")
 
-    normalized_target = _validate_target(target, profile=profile)
-    requested_frame_count = None
+    still = _validate_output_mode(output_mode)
+    normalized_target = _validate_target(target, profile=profile, still=still)
+    requested_frame_count = MINIMAX_H3_STILL_FRAME_COUNT if still else None
     if normalized_target.get("duration_seconds") is not None:
         requested_frame_count = int(
             round(
@@ -332,7 +354,7 @@ def minimax_h3_validate_canonical_request(
                     f"conditions[{index}]: video references are not supported "
                     f"in v1 for task {profile.task!r} (image/audio only)"
                 )
-    if normalized_target.get("duration_seconds") is None:
+    if normalized_target.get("duration_seconds") is None and not still:
         # Only reachable for duration_from_audio_reference profiles.
         duration_sources = [
             cond
@@ -358,6 +380,8 @@ def minimax_h3_validate_canonical_request(
         "conditions": normalized_conditions,
         "target": normalized_target,
     }
+    if still:
+        canonical["output_mode"] = MINIMAX_H3_OUTPUT_MODE_STILL
     normalized_flow_shift = _optional_positive_finite_float(flow_shift, "flow_shift")
     normalized_audio_flow_shift = _optional_positive_finite_float(
         audio_flow_shift, "audio_flow_shift"

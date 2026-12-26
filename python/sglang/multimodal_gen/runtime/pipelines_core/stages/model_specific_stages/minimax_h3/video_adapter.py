@@ -17,7 +17,12 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
     VideoGenerationsRequest,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.constants import (
+    MINIMAX_H3_OUTPUT_MODE_STILL,
     MINIMAX_H3_SUPPORTED_FPS,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.resolved_plan import (
+    minimax_h3_plan_from_batch,
+    minimax_h3_shape_is_still,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.task_profiles import (
     canonical_minimax_h3_task,
@@ -39,6 +44,17 @@ def _parse_extra_value(value: Any) -> Any:
         return json.loads(value)
     except (json.JSONDecodeError, TypeError, ValueError):
         return value
+
+
+_MINIMAX_H3_OUTPUT_MODES = (None, "decoded_files", MINIMAX_H3_OUTPUT_MODE_STILL)
+
+
+def _validate_output_mode(output_mode: Any) -> None:
+    if output_mode not in _MINIMAX_H3_OUTPUT_MODES:
+        raise ValueError(
+            "MiniMax H3 SGLang backend only supports output_mode='decoded_files' "
+            f"or 'still', got {output_mode!r}"
+        )
 
 
 def _format_video_seconds(value: float) -> str:
@@ -186,7 +202,26 @@ class MiniMaxH3VideoModelAdapter:
         )
         if quality is not None:
             kwargs["quality"] = quality
+        self._apply_server_spectrum_default(kwargs)
         return kwargs
+
+    @staticmethod
+    def _apply_server_spectrum_default(kwargs: dict[str, Any]) -> None:
+        """--minimax-h3-spectrum: Spectrum for a request that chose neither enable_spectrum, a quality level nor
+        Cache-DiT of its own."""
+        from sglang.multimodal_gen.runtime.server_args import get_global_server_args
+
+        default = get_global_server_args().minimax_h3_spectrum_params()
+        if (
+            default is None
+            or "enable_spectrum" in kwargs
+            or kwargs.get("quality") is not None
+            or kwargs.get("enable_cache_dit")
+        ):
+            return
+        kwargs["enable_spectrum"] = True
+        requested = kwargs.get("spectrum_params")
+        kwargs["spectrum_params"] = {**default, **(requested or {})}
 
     def validate_transport_options(
         self,
@@ -203,12 +238,7 @@ class MiniMaxH3VideoModelAdapter:
                 "audio_guidance_scale is not supported: MiniMax H3 serves only "
                 "the CFG-distilled single-positive-branch checkpoint"
             )
-        output_mode = _extra_value(request, "output_mode")
-        if output_mode not in (None, "decoded_files"):
-            raise ValueError(
-                "MiniMax H3 SGLang backend only supports "
-                f"output_mode='decoded_files', got {output_mode!r}"
-            )
+        _validate_output_mode(_extra_value(request, "output_mode"))
         if request.enable_frame_interpolation:
             raise ValueError(
                 "MiniMax H3 does not support enable_frame_interpolation: the "
@@ -243,12 +273,7 @@ class MiniMaxH3VideoModelAdapter:
                 "MiniMax H3 DiffGenerator requires save_output=True and a non-empty "
                 "output_path for validated file delivery"
             )
-        output_mode = getattr(sampling_params, "output_mode", None)
-        if output_mode not in (None, "decoded_files"):
-            raise ValueError(
-                "MiniMax H3 SGLang backend only supports "
-                f"output_mode='decoded_files', got {output_mode!r}"
-            )
+        _validate_output_mode(sampling_params.output_mode)
 
     def prepare_for_queue_sync(self, batch: Req) -> None:
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.prequeue import (
@@ -272,10 +297,6 @@ class MiniMaxH3VideoModelAdapter:
             for key in ("schema", "task", "prompt", "conditions", "target")
         ):
             return None
-        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.resolved_plan import (
-            minimax_h3_plan_from_batch,
-        )
-
         plan = minimax_h3_plan_from_batch(batch)
         if plan is None:
             return None
@@ -290,7 +311,7 @@ class MiniMaxH3VideoModelAdapter:
             )
         return shape
 
-    def project_queued_job_fields(self, batch: Req) -> dict[str, str]:
+    def project_queued_job_fields(self, batch: Req) -> dict[str, Any]:
         shape = self._resolved_shape(batch)
         if shape is None:
             return {}
@@ -298,7 +319,9 @@ class MiniMaxH3VideoModelAdapter:
         if shape.get("width") is not None and shape.get("height") is not None:
             fields["size"] = f"{int(shape['width'])}x{int(shape['height'])}"
         queued_frame_count = shape.get("frame_count")
-        if queued_frame_count is not None:
+        if minimax_h3_shape_is_still(shape):
+            fields["seconds"] = "0"
+        elif queued_frame_count is not None:
             fields["seconds"] = _format_video_seconds(
                 int(queued_frame_count) / float(shape["fps"])
             )
@@ -306,6 +329,14 @@ class MiniMaxH3VideoModelAdapter:
         explicit_fields = getattr(batch.sampling_params, "_explicit_fields", ())
         if quality and "quality" in explicit_fields:
             fields["quality"] = str(quality)
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.prequeue import (
+            MINIMAX_H3_ADMISSION_FIT_EXTRA_KEY,
+        )
+
+        fitted = batch.extra.get(MINIMAX_H3_ADMISSION_FIT_EXTRA_KEY)
+        if fitted is not None:
+            fields["notice"] = fitted.notice
+            fields["adjustments"] = fitted.adjustments()
         return fields
 
     def validate_final_outputs_sync(
@@ -322,14 +353,20 @@ class MiniMaxH3VideoModelAdapter:
 
         expected_frame_count = None
         expected_size = None
+        still = False
         shape = self._resolved_shape(batch)
         if shape is not None:
+            still = minimax_h3_shape_is_still(shape)
             if shape.get("frame_count") is not None:
                 expected_frame_count = int(shape["frame_count"])
             if shape.get("width") is not None and shape.get("height") is not None:
                 expected_size = (int(shape["width"]), int(shape["height"]))
 
         def probe_output(output_path: str) -> dict[str, str]:
+            if still:
+                return _probe_minimax_h3_still_fields(
+                    output_path, expected_size=expected_size
+                )
             return _probe_minimax_h3_output_fields(
                 output_path,
                 expected_frame_count=expected_frame_count,
@@ -351,6 +388,32 @@ class MiniMaxH3VideoModelAdapter:
                     f"{output_index}={media_fields}"
                 )
         return final_media_fields
+
+
+def _probe_minimax_h3_still_fields(
+    path: str,
+    *,
+    expected_size: tuple[int, int] | None = None,
+) -> dict[str, str]:
+    """Validate one final MiniMax H3 still: a PNG of the resolved canvas."""
+
+    from PIL import Image, UnidentifiedImageError
+
+    try:
+        with Image.open(path) as image:
+            image_format = image.format
+            width, height = image.size
+            image.verify()
+    except (OSError, UnidentifiedImageError) as exc:
+        raise RuntimeError(f"generated MiniMax H3 still is not a readable image: {exc}") from exc
+    if image_format != "PNG":
+        raise RuntimeError(f"generated MiniMax H3 still must be a PNG, got {image_format!r}")
+    if expected_size is not None and (width, height) != expected_size:
+        raise RuntimeError(
+            "generated MiniMax H3 still size does not match the resolved request: "
+            f"expected {expected_size[0]}x{expected_size[1]}, got {width}x{height}"
+        )
+    return {"size": f"{width}x{height}", "seconds": "0"}
 
 
 def _probe_minimax_h3_output_fields(

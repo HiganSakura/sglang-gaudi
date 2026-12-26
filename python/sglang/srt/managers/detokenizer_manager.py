@@ -17,6 +17,7 @@ import dataclasses
 import logging
 import os
 import signal
+import time
 from collections import OrderedDict, defaultdict
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -69,6 +70,13 @@ logger = logging.getLogger(__name__)
 # For more details, see: https://github.com/sgl-project/sglang/issues/2812
 # Use power of 2 values for better memory allocation.
 DETOKENIZER_MAX_STATES = int(os.environ.get("SGLANG_DETOKENIZER_MAX_STATES", 1 << 16))
+
+# Phase-5 step profiler: when enabled, the detokenizer logs one line per output
+# message so the receive, decode and send legs of the scheduler -> detokenizer ->
+# tokenizer hop can be attributed. Disabled by default, where the only added cost
+# is a boolean test per phase and no clock is read. The one-line-per-message
+# cadence is the throttle: a decode step produces exactly one message.
+_STEP_PROFILE_ENABLED = os.environ.get("SGLANG_HPU_STEP_PROFILE", "0") == "1"
 
 
 @dataclasses.dataclass
@@ -179,11 +187,45 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
     def event_loop(self):
         """The event loop that handles requests"""
         while True:
+            if _STEP_PROFILE_ENABLED:
+                prof_recv_start = time.perf_counter_ns()
+                prof_recv_cpu_start = time.process_time_ns()
             with self.soft_watchdog.disable():
                 recv_obj = sock_recv(self.recv_from_scheduler)
+            if _STEP_PROFILE_ENABLED:
+                prof_recv_done = time.perf_counter_ns()
+                prof_recv_cpu_done = time.process_time_ns()
             output = self._request_dispatcher(recv_obj)
+            if _STEP_PROFILE_ENABLED:
+                prof_decode_done = time.perf_counter_ns()
+                prof_decode_cpu_done = time.process_time_ns()
             if output is not None:
                 sock_send(self.send_to_tokenizer, output)
+            if _STEP_PROFILE_ENABLED:
+                # One line per received message. The three absolute timestamps
+                # live on the same host monotonic clock as the scheduler and
+                # tokenizer, so the hops can be aligned offline; the process
+                # times separate CPU burn from blocked waiting.
+                prof_send_done = time.perf_counter_ns()
+                prof_send_cpu_done = time.process_time_ns()
+                rids = getattr(recv_obj, "rids", None)
+                rid = rids[0] if rids else (getattr(recv_obj, "rid", None) or "-")
+                logger.info(
+                    "STEP_PROFILE detok rid=%s bs=%d recv_ns=%d decode_done_ns=%d "
+                    "send_done_ns=%d recv_us=%.3f recv_cpu_us=%.3f decode_us=%.3f "
+                    "decode_cpu_us=%.3f send_us=%.3f send_cpu_us=%.3f",
+                    rid,
+                    len(rids) if rids else 0,
+                    prof_recv_done,
+                    prof_decode_done,
+                    prof_send_done,
+                    (prof_recv_done - prof_recv_start) / 1e3,
+                    (prof_recv_cpu_done - prof_recv_cpu_start) / 1e3,
+                    (prof_decode_done - prof_recv_done) / 1e3,
+                    (prof_decode_cpu_done - prof_recv_cpu_done) / 1e3,
+                    (prof_send_done - prof_decode_done) / 1e3,
+                    (prof_send_cpu_done - prof_decode_cpu_done) / 1e3,
+                )
             self.soft_watchdog.feed()
 
     def trim_matched_stop(

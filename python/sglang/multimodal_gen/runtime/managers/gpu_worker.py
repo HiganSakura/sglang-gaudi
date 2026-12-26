@@ -654,7 +654,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 # Drop the previous request's allocator pool so each probe
                 # starts from the same placement and can return released
                 # component storage before its allocated peak is measured.
-                torch.get_device_module().empty_cache()
+                current_platform.empty_cache()
             self._release_warmup_pool(req)
             if not current_platform.is_cpu() and not current_platform.is_mps():
                 torch.get_device_module().reset_peak_memory_stats()
@@ -752,7 +752,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 and not req.return_raw_frames
             ):
                 with maybe_record_function("EMPTY_CACHE"):
-                    torch.get_device_module().empty_cache()
+                    current_platform.empty_cache()
 
             if req.perf_dump_path is not None or envs.SGLANG_DIFFUSION_STAGE_LOGGING:
                 if not req.is_warmup:
@@ -789,7 +789,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             self._record_output_peak_memory(output_batch, is_warmup=req.is_warmup)
             # clean cache if OOM
             if not current_platform.is_cpu():
-                torch.get_device_module().empty_cache()
+                current_platform.empty_cache()
         finally:
             # also runs on the propagate_forward_errors re-raise: a warmup
             # forward that never completed must still leave a failed record,
@@ -1082,7 +1082,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
 
         IPC_A2A.drop_staging()
         drop_a2a_staging_buffers()
-        torch.get_device_module().empty_cache()
+        current_platform.empty_cache()
 
     def _record_output_peak_memory(
         self, output_batch: OutputBatch, *, is_warmup: bool = False

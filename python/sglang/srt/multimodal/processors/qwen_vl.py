@@ -330,6 +330,7 @@ async def preprocess_video(
 
 # Compatible with Qwen-VL & Qwen-Omni Series
 class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+    accepts_token_ids_with_images = True
     supports_transformers_backend = True
     generates_input_ids_from_raw_prompt = True
     artifact_modality = Modality.IMAGE
@@ -362,6 +363,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             "qwen3_5",
             "qwen3_5_moe",
             "qwen4_exp",
+            "qwen4_moe",
             "intern_s2_preview",
             "interns2_mobius",
         ):
@@ -574,6 +576,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             "qwen3_5",
             "qwen3_5_moe",
             "qwen4_exp",
+            "qwen4_moe",
             "intern_s2_preview",
             "interns2_mobius",
             "cosmos3_omni",
@@ -712,6 +715,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 "qwen3_5",
                 "qwen3_5_moe",
                 "qwen4_exp",
+                "qwen4_moe",
                 "intern_s2_preview",
                 "cosmos3_omni",
             ]
@@ -1045,6 +1049,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             "qwen3_5",
             "qwen3_5_moe",
             "qwen4_exp",
+            "qwen4_moe",
             "intern_s2_preview",
             "interns2_mobius",
             "cosmos3_omni",

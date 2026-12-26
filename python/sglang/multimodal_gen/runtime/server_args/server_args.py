@@ -406,6 +406,14 @@ class ServerArgs(DisaggServerArgsMixin):
     # the 24.2 GiB checkpoint. Expert knobs (GPU slot count, fp32 rebuild)
     # live in envs.py as SGLANG_DIFFUSION_MINIMAX_H3_ADALN_*.
     minimax_h3_adaln_host_cache_gb: float = 8.0
+    # Spectrum step skipping on by default for MiniMax H3 video requests:
+    # "WARMUP,WINDOW,FLEX" (the cookbook's 11,5,1.0). A request setting
+    # enable_spectrum (false runs every step), quality or Cache-DiT wins.
+    minimax_h3_spectrum: str | None = None
+    # Block-sparse attention by default for MiniMax H3 video requests from this
+    # denoise step on (the AOT recipes' attention_sparse); a request setting
+    # sparse_attention_dense_steps keeps its own.
+    minimax_h3_sparse_dense_steps: int | None = None
     # Explicit quantization method override (e.g. "mxfp8", "fp8", "modelslim").
     # When set, the transformer loader uses it instead of auto-detection.
     quantization: str | None = None
@@ -550,6 +558,9 @@ class ServerArgs(DisaggServerArgsMixin):
 
     output_path: str | None = "outputs/"
     input_save_path: str | None = "inputs/uploads"
+    # Jobs /v1/videos accepts beyond the one running: a new job past them is refused with 429 (the
+    # caller tries again), never queued silently behind work it cannot see.
+    max_queued_video_jobs: int = 0
 
     # Prompt text file for batch processing
     prompt_file_path: str | None = None
@@ -683,7 +694,24 @@ class ServerArgs(DisaggServerArgsMixin):
         self._validate_batching()
         self._validate_breakable_cuda_graph()
         self._validate_minimax_h3_adaln()
+        self.minimax_h3_spectrum_params()
         self.pipeline_config.validate_server_args(self)
+
+    def minimax_h3_spectrum_params(self) -> dict[str, Any] | None:
+        """--minimax-h3-spectrum as SpectrumParams fields, or None."""
+        if self.minimax_h3_spectrum is None:
+            return None
+        parts = self.minimax_h3_spectrum.split(",")
+        try:
+            if len(parts) != 3:
+                raise ValueError
+            warmup, window, flex = int(parts[0]), float(parts[1]), float(parts[2])
+        except ValueError:
+            raise ValueError(
+                "--minimax-h3-spectrum takes WARMUP,WINDOW,FLEX (e.g. 11,5,1.0), "
+                f"got {self.minimax_h3_spectrum!r}"
+            ) from None
+        return {"warmup_steps": warmup, "window_size": window, "flex_window": flex}
 
     def _validate_minimax_h3_adaln(self) -> None:
         # Warn, not raise: config-file and from_kwargs construction mark every
@@ -2102,6 +2130,30 @@ class ServerArgs(DisaggServerArgsMixin):
             ),
         )
         parser.add_argument(
+            "--minimax-h3-sparse-dense-steps",
+            type=int,
+            default=ServerArgs.minimax_h3_sparse_dense_steps,
+            help=(
+                "Run MiniMax H3 video requests with block-sparse attention "
+                "(the AOT recipes' attention_sparse, approximate) from this "
+                "denoise step on by default. A request setting "
+                "sparse_attention_dense_steps keeps its own (a value past the "
+                "last step stays dense)."
+            ),
+        )
+        parser.add_argument(
+            "--minimax-h3-spectrum",
+            type=str,
+            default=ServerArgs.minimax_h3_spectrum,
+            help=(
+                "Run MiniMax H3 video requests with Spectrum step skipping by "
+                "default: WARMUP,WINDOW,FLEX (e.g. 11,5,1.0, ~2.6-2.9x fewer "
+                "DiT forwards' time, approximate). A request with "
+                "enable_spectrum (false runs every step), a quality level or "
+                "enable_cache_dit keeps its own choice."
+            ),
+        )
+        parser.add_argument(
             "--minimax-h3-adaln-cache-path",
             type=str,
             default=ServerArgs.minimax_h3_adaln_cache_path,
@@ -2901,6 +2953,13 @@ class ServerArgs(DisaggServerArgsMixin):
             type=str,
             default=ServerArgs.input_save_path,
             help='Directory path to save uploaded input images/videos. Set to "" to disable persistent saving.',
+        )
+        parser.add_argument(
+            "--max-queued-video-jobs",
+            type=int,
+            default=ServerArgs.max_queued_video_jobs,
+            help="Video jobs accepted beyond the running one; POST /v1/videos answers 429 (server_busy, "
+            "Retry-After) once that many are waiting. 0: one job at a time.",
         )
 
         # LoRA

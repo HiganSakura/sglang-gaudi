@@ -177,6 +177,9 @@ class MambaAttnBackendBase(AttentionBackend):
             ]
             has_mamba_track_mask = bool(rows)
             track_mask_indices = self._track_indices_to_device(rows) if rows else None
+        elif forward_batch.mamba_track_mask_cpu is not None:
+            # A decode batch's mask on the host: no device sync each step.
+            has_mamba_track_mask = any(forward_batch.mamba_track_mask_cpu)
         else:
             has_mamba_track_mask = bool(
                 forward_batch.mamba_track_mask is not None
@@ -1498,13 +1501,24 @@ class HybridLinearAttnBackend(AttentionBackend):
             )
             return
 
-        scatter_mamba_states_after_mtp_verify(
-            mamba_caches,
-            state_indices_tensor,
-            last_correct_step_indices,
-            mamba_track_indices,
-            mamba_steps_to_track,
-        )
+        if mamba_caches.temporal.device.type == "hpu":
+            from sglang.srt.hardware_backend.hpu.spec_state import commit_verify_states
+
+            commit_verify_states(
+                mamba_caches,
+                state_indices_tensor,
+                last_correct_step_indices,
+                mamba_track_indices,
+                mamba_steps_to_track,
+            )
+        else:
+            scatter_mamba_states_after_mtp_verify(
+                mamba_caches,
+                state_indices_tensor,
+                last_correct_step_indices,
+                mamba_track_indices,
+                mamba_steps_to_track,
+            )
 
         self._update_ple_state_after_mtp_verify(
             state_indices_tensor,

@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DSV4.1 DP-X status</title>
+<style>
+  :root { color-scheme: dark; --fg:#e6e6e6; --dim:#8a8a8a; --line:#333; --ok:#4ea1d3; --warn:#d98a3a; --bad:#d35b4e; }
+  body { margin:0; font:13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; background:#111; color:var(--fg); }
+  header { display:flex; gap:16px; align-items:baseline; padding:10px 14px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:14px; margin:0; font-weight:600; }
+  header .dim { color:var(--dim); }
+  main { padding:14px; display:grid; gap:18px; }
+  h2 { font-size:13px; margin:0 0 8px; color:var(--dim); font-weight:600; text-transform:uppercase; letter-spacing:.06em; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(240px, 1fr)); gap:10px; }
+  .card { border:1px solid var(--line); padding:9px 10px; border-radius:4px; }
+  .row { display:flex; justify-content:space-between; gap:10px; white-space:nowrap; }
+  .bar { height:4px; background:#222; margin:5px 0 7px; }
+  .bar > i { display:block; height:100%; background:var(--ok); }
+  .dim { color:var(--dim); }
+  table { border-collapse:collapse; width:100%; }
+  th, td { text-align:left; padding:3px 8px 3px 0; border-bottom:1px solid #1d1d1d; font-weight:400; }
+  th { color:var(--dim); }
+  .heat { display:grid; gap:1px; }
+  .cell { height:12px; }
+  .legend { color:var(--dim); margin-top:6px; }
+  .err { color:var(--warn); }
+  .ids { max-height:180px; overflow:auto; border-left:1px solid var(--line); padding-left:8px; margin-top:4px; }
+  details summary { cursor:pointer; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script type="module">
+// The DP-X status page.  Solid is vendored beside this file (vendor/*.mjs, one shared reactive core) so the page needs
+// no build step and no network - an air-gapped Gaudi host must still be able to show its own caches.
+//
+// The view is re-rendered on every poll rather than wired expression by expression: `solid-js/html` inserts a plain
+// value once, so a template written the obvious way paints the first payload and never updates.  Re-rendering a
+// hand-sized tree twice a second costs nothing and keeps the markup readable.
+import { render } from "./vendor/web.mjs";
+import html from "./vendor/html.mjs";
+
+const REFRESH_MS = 2000;
+const container = document.getElementById("app");
+
+const pct = (value, total) => (total > 0 ? Math.min(100, (100 * value) / total) : 0);
+const num = (value) => (Number.isInteger(value) ? value : value.toFixed(3));
+
+// "Which experts": per layer, the ids the card holds.  Named rather than summarised, because "800 of 800" is compatible
+// with the wrong 800 and this is the only place the page can answer "is layer 17 holding what it needs".
+function whichExperts(experts) {
+  if (!experts.per_layer_ids || !experts.per_layer_ids.length) return html`<span class="dim">not reported</span>`;
+  return html`<details><summary class="dim">which (${experts.experts_per_layer} a layer, ${experts.per_layer_ids.length} layers)</summary>
+    <div class="ids">${experts.per_layer_ids.map(
+      (ids, layer) => html`<div class="row"><span class="dim">L${layer}</span><span>${ids.join(" ")}</span></div>`
+    )}</div>
+  </details>`;
+}
+
+const tier = (name, kv) =>
+  kv && kv[name]
+    ? html`<span>${kv[name].pages}</span>`
+    : html`<span class="dim">—</span>`;
+
+function cardTile(card) {
+  const experts = card.experts;
+  const kv = card.kv || {};
+  const device = card.device || {};
+  const compute = card.compute || {};
+  const host = card.host || {};
+  return html`<div class="card">
+    <div class="row"><b>card ${card.card}</b><span class="dim">dp ${card.dp_size}</span></div>
+    <div class="bar"><i style=${`width:${pct(experts.resident, experts.slots)}%`}></i></div>
+    <div class="row"><span class="dim">experts</span><span>${experts.resident} / ${experts.slots}</span></div>
+    ${whichExperts(experts)}
+    <div class="row"><span class="dim">vram</span><span>${device.vram_util === undefined ? "—" : `${(100 * device.vram_util).toFixed(0)}%`}</span></div>
+    <div class="bar"><i style=${`width:${device.vram_util === undefined ? 0 : 100 * device.vram_util}%`}></i></div>
+    <div class="row"><span class="dim">compute</span><span>${compute.busy === undefined ? "—" : `${(100 * compute.busy).toFixed(0)}%`}</span></div>
+    <div class="bar"><i style=${`width:${compute.busy === undefined ? 0 : 100 * compute.busy}%`}></i></div>
+    <div class="row"><span class="dim">kv v · r · d</span><span>${tier("vram", kv)} · ${tier("ram", kv)} · ${tier("disk", kv)}</span></div>
+    <div class="row"><span class="dim">dropped by rank</span><span>${(experts.drop_by_position && experts.drop_by_position.length)
+      ? experts.drop_by_position.map((n, i) => `${i}:${n}`).join(" ") : "—"}</span></div>
+    <div class="row"><span class="dim">mass dropped</span><span>${experts.mass_dropped_fraction === undefined ? "—" : `${(100 * experts.mass_dropped_fraction).toFixed(1)}%`}</span></div>
+    <div class="row"><span class="dim">true · fetch</span><span>${experts.true_expert_rate === undefined ? "—" : num(experts.true_expert_rate)} · ${experts.fetch_rate === undefined ? "—" : num(experts.fetch_rate)}</span></div>
+    <div class="row"><span class="dim">true rate</span><span>${num(experts.true_rate)}</span></div>
+    <div class="row"><span class="dim">fetches</span><span>${experts.fetches}</span></div>
+    <div class="row"><span class="dim">evictions</span><span>${experts.evictions}</span></div>
+    <div class="row"><span class="dim">requests</span><span>${card.requests.active}</span></div>
+    <div class="row"><div class="row"><span class="dim">kv pages v·r·d</span><span>${kv.vram.pages} · ${kv.ram.pages} · ${kv.disk.pages}</span></div>
+  </div>`;
+}
+
+// Card x layer residency: one row a card, one cell a layer, brightness the share of that layer's budget it holds.
+// A single scalar per card would hide a layer being paged out constantly, which is what the panel exists to show.
+function heatmap(cards) {
+  const layers = Math.max(0, ...cards.map((card) => card.experts.per_layer.length));
+  if (!layers) return html`<div class="dim">no per-layer data reported yet</div>`;
+  const perLayerSlots = cards[0].experts.slots / Math.max(1, layers);
+  // One grid for every card, not a grid a row: a grid per row lets each row size its own columns and they drift.
+  const cells = [];
+  for (const card of cards) {
+    for (const [layer, value] of card.experts.per_layer.entries()) {
+      cells.push(html`<div class="cell"
+        title=${`card ${card.card} layer ${layer}: ${value} resident of ${Math.round(perLayerSlots)}`}
+        style=${`background:rgba(78,161,211,${(0.10 + 0.9 * (pct(value, perLayerSlots) / 100)).toFixed(3)})`}></div>`);
+    }
+  }
+  return html`<div>
+    <div class="heat" style=${`grid-template-columns:repeat(${layers}, 1fr)`}>${cells}</div>
+    <div class="legend">brightness = resident share of a layer's budget · ${cards.length} cards × ${layers} layers</div>
+  </div>`;
+}
+
+function view(state) {
+  const totals = state.totals || {};
+  const cards = state.cards || [];
+  const errors = state.errors || [];
+  const pages = totals.kv_pages || {};
+  return html`<header>
+    <h1>DeepSeek-V4.1 DP-X</h1>
+    <span class="dim">${state.layout.cards} of ${state.layout.dp_size} cards</span>
+    <span class="dim">experts ${totals.experts_resident || 0} / ${totals.expert_slots || 0}</span>
+    <span class="dim">kv vram ${pages.vram ?? "—"} · ram ${pages.ram ?? "—"} · disk ${pages.disk ?? "—"}</span>
+    <span class="dim">active ${totals.requests_active || 0}</span>
+    ${errors.length ? html`<span class="err">${errors.join("; ")}</span>` : html`<span></span>`}
+  </header>
+  <main>
+    <section><h2>cards</h2><div class="grid">${cards.map(cardTile)}</div></section>
+    <section><h2>ram tier (host)</h2>
+      <table>
+        <thead><tr><th>card</th><th>experts addressable</th><th>experts pinned</th><th>pinned / mapped</th><th>kv pages</th><th>kv hits</th></tr></thead>
+        <tbody>${cards.map((card) => html`<tr>
+          <td>${card.card}</td>
+          <td>${card.host.experts_total === undefined ? "—" : `${card.host.experts_total} (${card.host.experts_per_layer} × ${card.host.layers})`}</td>
+          <td>${card.host.experts_pinned === undefined ? "—" : Math.round(card.host.experts_pinned)}</td>
+          <td>${card.host.pinned_gb === undefined ? "—" : `${card.host.pinned_gb.toFixed(1)} / ${card.host.mapped_gb.toFixed(1)} GB`}</td>
+          <td>${tier("ram", card.kv)}</td>
+          <td>${card.kv && card.kv.ram ? card.kv.ram.hits : "—"}</td>
+        </tr>`)}</tbody>
+      </table>
+      <div class="legend">addressable = every expert the checkpoint holds; pinned = the share locked in RAM (mlock)</div>
+    </section>
+    <section><h2>disk tier (storage)</h2>
+      <table>
+        <thead><tr><th>card</th><th>kv pages</th><th>kv hits</th></tr></thead>
+        <tbody>${cards.map((card) => html`<tr>
+          <td>${card.card}</td>
+          <td>${tier("disk", card.kv)}</td>
+          <td>${card.kv && card.kv.disk ? card.kv.disk.hits : "—"}</td>
+        </tr>`)}</tbody>
+      </table>
+      <div class="legend">one file per page key under the storage backend's directory; a disk hit is a fetch served from it</div>
+    </section>
+    <section><h2>expert residency, card × layer</h2>${heatmap(cards)}</section>
+    <section><h2>live requests</h2>
+      <table>
+        <thead><tr><th>card</th><th>active</th><th>tokens</th><th>experts</th><th>kv vram / ram / disk</th></tr></thead>
+        <tbody>${cards.map((card) => html`<tr>
+          <td>${card.card}</td><td>${card.requests.active}</td><td>${card.requests.tokens}</td>
+          <td>${card.experts.resident} / ${card.experts.slots}</td>
+          <td>${tier("vram", card.kv)} / ${tier("ram", card.kv)} / ${tier("disk", card.kv)}</td>
+        </tr>`)}</tbody>
+      </table>
+    </section>
+  </main>`;
+}
+
+const EMPTY = { layout: { dp_size: 0, cards: 0 }, cards: [], totals: {}, errors: [] };
+
+let state = EMPTY;
+let dispose = null;
+
+function draw() {
+  if (dispose) dispose();
+  dispose = render(() => view(state), container);
+}
+
+async function refresh() {
+  try {
+    const response = await fetch("/dsv41/status", { cache: "no-store" });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    state = await response.json();
+  } catch (exc) {
+    // Keep the last good numbers on screen and say why they are stale, rather than blanking the page.
+    state = { ...state, errors: [...(state.errors || []).filter((e) => !e.startsWith("page:")), `page: ${exc}`] };
+  }
+  draw();
+}
+
+draw();
+refresh();
+setInterval(refresh, REFRESH_MS);
+</script>
+</body>
+</html>

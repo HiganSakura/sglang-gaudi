@@ -422,6 +422,7 @@ class DraftBlockProposer:
             batch_size=bs,
             input_ids=draft_block_ids.flatten(),
             req_pool_indices=batch.req_pool_indices,
+            req_pool_indices_cpu=batch.req_pool_indices_cpu,
             seq_lens=prefix_lens,
             out_cache_loc=draft_cache_loc,
             seq_lens_sum=draft_seq_lens_sum,

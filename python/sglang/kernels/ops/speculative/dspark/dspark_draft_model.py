@@ -386,6 +386,17 @@ class CommitKvProj:
         wkv_linears: list[torch.nn.Module],
         allow_strided_output: bool = False,
     ) -> list[torch.Tensor]:
+        import os as _do
+
+        if _do.environ.get("SGLANG_HPU_DSV41_PROBE"):
+            print(
+                "DSV4_DISPATCH is_cuda=%r device=%r dtype=%r supported=%r"
+                % (
+                    main_x.is_cuda, main_x.device, main_x.dtype,
+                    _fused_commit_kv_proj_supported(wkv_linears=wkv_linears),
+                ),
+                flush=True,
+            )
         if main_x.is_cuda and _fused_commit_kv_proj_supported(wkv_linears=wkv_linears):
             return cls.triton(
                 main_x=main_x,

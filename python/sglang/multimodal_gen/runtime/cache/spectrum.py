@@ -106,8 +106,13 @@ class ChebyshevForecaster(nn.Module):
     """Chebyshev-basis ridge regression forecaster over diffusion step index.
 
     Keeps a sliding window of (step, flattened_feature) pairs from recent *real*
-    DiT forwards. On predict(), fits ridge regression coefficients for Chebyshev
-    bases T_0..T_M on normalized time, then evaluates at the requested step.
+    DiT forwards. predict() evaluates the ridge regression of the features on
+    Chebyshev bases T_0..T_M of normalized time at the requested step. That
+    forecast is linear in the stored features, ``h* = sum_i w_i h_i``, with
+    weights ``w = X (X^T X + lam I)^-1 x*`` that depend on the step indices
+    only: they are solved on the host (a (M+1)-square system) and the features
+    are combined once where they are stored, never fitting (M+1) coefficient
+    vectors of the feature's size.
     """
 
     def __init__(
@@ -118,6 +123,7 @@ class ChebyshevForecaster(nn.Module):
         num_steps: int = 50,
         device: Optional[torch.device] = None,
         feature_shape: Optional[torch.Size] = None,
+        storage_dtype: torch.dtype = torch.float32,
     ) -> None:
         super().__init__()
         self.M = M
@@ -131,7 +137,9 @@ class ChebyshevForecaster(nn.Module):
         self._count = 0
         self._shape: Optional[torch.Size] = feature_shape
         self._feature_dtype: Optional[torch.dtype] = None
-        self._coef: Optional[torch.Tensor] = None
+        self.storage_dtype = storage_dtype
+        # The steps of t_buf on the host, where the weights are solved.
+        self._t_host = torch.zeros(K, dtype=torch.float64)
         self.device_ref = device
         self._tau_scale = 2.0 / float(self.num_steps) if self.num_steps != 0 else 0.0
 
@@ -164,7 +172,7 @@ class ChebyshevForecaster(nn.Module):
         h_flat, shape = _flatten(h)
         if self._feature_dtype is None:
             self._feature_dtype = h_flat.dtype
-        h_flat = h_flat.to(device).to(torch.float32)
+        h_flat = h_flat.to(device=device, dtype=self.storage_dtype)
         if self._shape is None:
             self._shape = shape
         else:
@@ -174,16 +182,14 @@ class ChebyshevForecaster(nn.Module):
             # Preallocate the ring buffer once the flattened feature size is known
             self.t_buf = torch.zeros(self.K, dtype=torch.float32, device=device)
             self._H_buf = torch.zeros(
-                self.K, h_flat.shape[1], dtype=torch.float32, device=device
+                self.K, h_flat.shape[1], dtype=self.storage_dtype, device=device
             )
 
         self.t_buf[self._write_idx] = t_tensor
+        self._t_host[self._write_idx] = float(t)
         self._H_buf[self._write_idx] = h_flat[0]
         self._write_idx = (self._write_idx + 1) % self.K
         self._count = min(self._count + 1, self.K)
-
-        # Invalidate cached ridge coefficients; will be refit on next predict()
-        self._coef = None
 
     def _recent(self, n: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Return the last `min(n, count)` valid (t, h) entries in chronological
@@ -208,38 +214,28 @@ class ChebyshevForecaster(nn.Module):
     def ready(self) -> bool:
         return self._count >= 1
 
-    def _fit_if_needed(self) -> None:
-        """Fit ridge regression coefficients on cached (t, h) pairs if not cached."""
-        if self._coef is not None:
-            return
-        assert self.ready()
-        assert self._H_buf is not None
-        assert self._feature_dtype is not None
-        feature_dtype = self._feature_dtype
-        t, h = self.t_buf[: self._count], self._H_buf[: self._count]
-        taus = self._taus(t)
-        # Ridge solve in fp32; autocast would keep matmuls in bf16 and break
-        # torch.cholesky_solve dtype requirements.
-        with torch.autocast(device_type=self._H_buf.device.type, enabled=False):
-            x = self._build_design(taus).to(torch.float32)
-            p = x.shape[1]
-            lam_i = self.lam * torch.eye(p, device=x.device, dtype=x.dtype)
-            xt = x.transpose(0, 1)
-            xtx = xt @ x + lam_i
-            xth = xt @ h
-            self._coef = _ridge_cholesky_solve(xtx, xth).to(feature_dtype)
+    def _weights(self, t_star: float) -> torch.Tensor:
+        """F64 [count] on the host: the ridge forecast at ``t_star`` as a
+        combination of the stored features ``H_buf[:count]``."""
+        x = self._build_design(self._taus(self._t_host[: self._count]))
+        p = x.shape[1]
+        xtx = x.transpose(0, 1) @ x + self.lam * torch.eye(p, dtype=x.dtype)
+        x_star = self._build_design(self._taus(torch.tensor([float(t_star)], dtype=x.dtype)))
+        return (x @ _ridge_cholesky_solve(xtx, x_star.transpose(0, 1)))[:, 0]
 
     @torch.no_grad()
     def predict(self, t_star: float | torch.Tensor) -> torch.Tensor:
         assert self._shape is not None
-        device = self.t_buf.device
-        t_star = torch.as_tensor(t_star, dtype=torch.float32, device=device)
-        self._fit_if_needed()
-        assert self._coef is not None
-        tau_star = self._taus(t_star)
-        x_star = self._build_design(tau_star[None]).to(self._coef.dtype)
-        h_flat = x_star @ self._coef
-        return _unflatten(h_flat, self._shape)
+        assert self.ready()
+        assert self._H_buf is not None
+        assert self._feature_dtype is not None
+        weights = self._weights(float(t_star)).tolist()
+        # Accumulated in F32 whatever the storage, never under autocast.
+        with torch.autocast(device_type=self._H_buf.device.type, enabled=False):
+            h_flat = self._H_buf[0].to(torch.float32) * weights[0]
+            for index in range(1, self._count):
+                h_flat.add_(self._H_buf[index], alpha=weights[index])
+        return _unflatten(h_flat.to(self._feature_dtype), self._shape)
 
 
 class SpectrumForecaster(nn.Module):
@@ -269,6 +265,8 @@ class SpectrumForecaster(nn.Module):
         assert self.cheb._feature_dtype is not None
         feature_dtype = self.cheb._feature_dtype
         t, h = self.cheb._recent(self.taylor_order + 1)
+        # Differences in F32 whatever the history's storage dtype.
+        h = h.to(torch.float32)
         h_i = h[-1]
         if t.numel() < 2:
             return _unflatten(h_i.reshape(1, -1), self.cheb._shape).to(feature_dtype)
@@ -338,6 +336,8 @@ class SpectrumMixin:
 
     # DiT model prefixes that run separate cond/uncond forwards (see TeaCache).
     _CFG_SUPPORTED_PREFIXES: set[str] = {"wan", "hunyuan", "sd3"}
+    # The dtype the forecaster keeps recorded features in.
+    _spectrum_history_dtype: torch.dtype = torch.float32
 
     def _init_spectrum_state(self) -> None:
         """Initialize Spectrum state variables. Dual-branch models (Wan, Hunyuan) track separate
@@ -369,6 +369,13 @@ class SpectrumMixin:
         self._spectrum_supports_cfg_cache = (
             self.prefix.lower() in self._CFG_SUPPORTED_PREFIXES
         )
+
+    def release_spectrum_history(self) -> None:
+        """Drop the forecasters' feature history once a request's denoise loop is over: it is not read again before the
+        next request's reset, and on the device it holds steps x target rows x hidden until then."""
+        self.spectrum_forecaster = None
+        if self._spectrum_supports_cfg_cache:
+            self.spectrum_forecaster_negative = None
 
     def reset_spectrum_state(self, spectrum_params: SpectrumParams) -> None:
         self.spectrum_cnt = 0
@@ -610,6 +617,7 @@ class SpectrumMixin:
                 num_steps=params.tau_num_steps,
                 device=features.device,
                 feature_shape=features.shape,
+                storage_dtype=self._spectrum_history_dtype,
             )
             forecaster = SpectrumForecaster(
                 cheb, taylor_order=params.taylor_order, w=params.w
@@ -654,7 +662,7 @@ H3_VIDEO_BLEND_WEIGHT = 0.5
 
 
 def apply_h3_spectrum_param_defaults(params: SpectrumParams) -> SpectrumParams:
-    """Shrink the generic 100-slot GPU buffer default to the H3 CPU window."""
+    """Shrink the generic 100-slot history default to H3's 8-step window."""
     if params.history_size == 100:
         params.history_size = H3_SPECTRUM_HISTORY_SIZE
     return params

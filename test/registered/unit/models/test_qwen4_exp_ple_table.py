@@ -27,6 +27,7 @@ from sglang.srt.models.qwen4_exp_ple_table import (
     allocate_ple_host_table,
     default_ple_table_dir,
     device_uses_host_page_tables,
+    gather_ple_rows_on_host,
     make_ple_file_prefetcher,
     make_ple_file_rss_trimmer,
     ple_table_file_name,
@@ -104,6 +105,24 @@ class TestPleFileTableAllocator(CustomTestCase):
         table = allocate_ple_host_table((4, 4), torch.bfloat16, "pinned", None)
         self.assertTrue(table.is_pinned())
         self.assertIsNone(make_ple_file_prefetcher(table))
+
+
+class TestPleHostGather(CustomTestCase):
+    def test_rows_of_this_shard_and_zeros_for_other_shards(self):
+        """A rank holding global rows [10, 18) answers ids on both sides of its shard with zero rows."""
+        for dtype in (torch.bfloat16, torch.float8_e4m3fn):
+            table = (torch.arange(8 * 6, dtype=torch.float32).reshape(8, 6) / 8).to(
+                dtype
+            )
+            ids = torch.tensor([[10, 17, 9], [18, 13, 0]], dtype=torch.int32)
+            rows = gather_ple_rows_on_host(table, ids, vocab_start=10, vocab_end=18)
+            self.assertEqual(rows.dtype, torch.bfloat16)
+            self.assertEqual(tuple(rows.shape), (2, 3, 6))
+            expected = torch.zeros(2, 3, 6, dtype=torch.bfloat16)
+            expected[0, 0] = table[0].to(torch.bfloat16)
+            expected[0, 1] = table[7].to(torch.bfloat16)
+            expected[1, 1] = table[3].to(torch.bfloat16)
+            self.assertTrue(torch.equal(rows, expected), f"{dtype=}")
 
 
 class TestPleFilePrefetcher(CustomTestCase):

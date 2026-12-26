@@ -9,9 +9,10 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
-from sglang.srt.utils import is_xpu
+from sglang.srt.utils import is_hpu, is_xpu
 
 _is_xpu = is_xpu()
+_is_hpu = is_hpu()
 
 
 def make_name(name: str) -> str:
@@ -175,6 +176,27 @@ def mega_moe_pre_dispatch(
     )
 
 
+def silu_and_mul_clamp_hpu(
+    input: torch.Tensor,
+    output: torch.Tensor,
+    swiglu_limit: float,
+) -> None:
+    """Gaudi fallback for the fused ``silu_and_mul_clamp`` JIT kernel.
+
+    Mirrors ``silu_mul_clamp_kernel``: the clamp is applied to the bf16 gate
+    and up halves before the activation, and the silu itself is evaluated in
+    fp32 before being narrowed back to the output dtype.
+    """
+    half = input.shape[-1] // 2
+    gate = input[..., :half]
+    up = input[..., half:]
+    if swiglu_limit is not None:
+        gate = gate.clamp(max=swiglu_limit)
+        up = up.clamp(min=-swiglu_limit, max=swiglu_limit)
+    activated = torch.nn.functional.silu(gate.to(torch.float32))
+    output.copy_((activated * up.to(torch.float32)).to(output.dtype))
+
+
 def silu_and_mul_clamp(
     input: torch.Tensor,
     output: torch.Tensor,
@@ -184,6 +206,8 @@ def silu_and_mul_clamp(
         from sgl_kernel import silu_and_mul_clamp
 
         silu_and_mul_clamp(input, output, float(swiglu_limit))
+    elif _is_hpu:
+        silu_and_mul_clamp_hpu(input, output, float(swiglu_limit))
     else:
         module = _jit_silu_and_mul_clamp_module(input.dtype)
         module.run(input, output, float(swiglu_limit))

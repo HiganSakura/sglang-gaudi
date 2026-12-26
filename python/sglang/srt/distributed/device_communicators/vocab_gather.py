@@ -45,6 +45,18 @@ class NcclVocabGather(VocabGather):
         self.group = group
 
     def __call__(self, local: torch.Tensor) -> torch.Tensor:
+        import os as _vo
+
+        if _vo.environ.get("SGLANG_HPU_DSV41_PROBE"):
+            print(
+                "DSV4_GATHER local(shape=%r dtype=%r contig=%r dev=%r)"
+                % (tuple(local.shape), local.dtype, local.is_contiguous(),
+                   local.device),
+                flush=True,
+            )
+            print("DSV4_GATHER before_materialise", flush=True)
+            local.cpu()
+            print("DSV4_GATHER local_bound", flush=True)
         return self.group.all_gather(local, dim=-1)
 
     def gather_stacked(self, local: torch.Tensor) -> torch.Tensor:

@@ -14,6 +14,8 @@ from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
     MiniMaxH3PipelineConfig,
 )
 from sglang.multimodal_gen.configs.sample.minimax_h3 import MiniMaxH3SamplingParams
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3 import admission
+from sglang.multimodal_gen.runtime.utils.server_capacity import ServerCapacityError
 from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
     VideoGenerationsRequest,
 )
@@ -275,8 +277,8 @@ def test_synthetic_warmup_target_honors_warmup_flags():
     assert target(resolution="832x464") == TARGET
 
 
-def test_duration_admission_accepts_released_4_to_15_second_range():
-    for duration in (4.0, 15.0):
+def test_duration_admission_accepts_1_to_15_seconds():
+    for duration in (1.0, 4.0, 15.0):
         target = {**TARGET, "duration_seconds": duration}
         canonical = minimax_h3_validate_canonical_request(
             task="t2va",
@@ -287,9 +289,9 @@ def test_duration_admission_accepts_released_4_to_15_second_range():
         )
         assert canonical["target"]["duration_seconds"] == duration
 
-    for duration in (3.9, 15.1):
+    for duration in (0.9, 15.1):
         target = {**TARGET, "duration_seconds": duration}
-        with pytest.raises(ValueError, match=r"\[4, 15\]"):
+        with pytest.raises(ValueError, match=r"\[1, 15\]"):
             minimax_h3_validate_canonical_request(
                 task="t2va",
                 prompt="duration contract",
@@ -657,3 +659,198 @@ def test_mps_admission_requires_layerwise_residency_for_every_h3_component():
         modes["audio_vae"] = RESIDENT
         with pytest.raises(ValueError, match="audio_vae"):
             MiniMaxH3PipelineConfig.validate_server_args(config, server_args)
+
+
+# Capacity admission: a job too large for this server is refused, or with fit_references its references shrink.
+class _Capacity:
+    buckets = [3968, 40960]
+
+    def holds(self, live_rows: int) -> bool:
+        return live_rows <= self.buckets[-1]
+
+
+def _rows_by_reference_edge(*, plan, shape, probe_facts, material_shapes):
+    # 30k rows of clip plus 4 rows per pixel of reference short edge.
+    del plan, shape, probe_facts
+    return 30000 + sum(4 * min(s["width"], s["height"]) for s in material_shapes.values())
+
+
+@pytest.fixture
+def server(monkeypatch):
+    monkeypatch.setattr(admission, "minimax_h3_live_rows", _rows_by_reference_edge)
+    monkeypatch.setattr(admission, "_aot_capacity", lambda directory: _Capacity())
+    monkeypatch.setattr("sglang.multimodal_gen.envs.SGLANG_DIFFUSION_HPU_H3_AOT_DIR", "/aot", raising=False)
+
+
+def _admit(*, fit: bool, edge: int = 2048):
+    shapes = {
+        0: {"width": edge, "height": edge * 16 // 9, "condition_index": 0},
+        1: {"width": edge, "height": edge, "condition_index": 1},
+    }
+    return admission.minimax_h3_admit(plan=None, shape={}, probe_facts={}, material_shapes=shapes,
+                                      image_sources={0: (900.0, 1600.0), 1: (500.0, 500.0)}, fit=fit)
+
+
+def test_a_job_that_fits_is_unchanged(server):
+    shapes, fitted = _admit(fit=True, edge=512)
+    assert fitted is None and shapes[0]["width"] == 512
+
+
+def test_too_large_is_refused_without_fit(server):
+    with pytest.raises(ServerCapacityError) as refused:
+        _admit(fit=False)
+    assert refused.value.max_rows == 40960
+
+
+def test_fit_shrinks_references_to_the_largest_edge_that_fits(server):
+    shapes, fitted = _admit(fit=True)
+    # 30000 + 4 * 2 * 1280 = 40240 fits; 1536 would be 42288.
+    assert fitted.reference_image_short_edge == 1280
+    assert fitted.adjustments() == {"reference_image_short_edge": 1280, "reference_images": 2}
+    assert "The 2 reference images were resized to a 1280px short edge" in fitted.notice
+    assert (shapes[0]["width"], shapes[0]["height"]) == (1280, 2272)
+    assert (shapes[1]["width"], shapes[1]["height"]) == (1280, 1280)
+
+
+def test_fit_refuses_when_even_the_floor_is_too_large(server, monkeypatch):
+    monkeypatch.setattr(_Capacity, "buckets", [3968, 33000])
+    with pytest.raises(ServerCapacityError, match="512px"):
+        _admit(fit=True)
+
+
+# A server whose device memory cannot encode 2048px references (TP2) refuses image jobs that fit its rows,
+# so the queue sends them to a larger server; with fit_references it shrinks them to its limit instead.
+def test_reference_edge_limit_refuses_or_shrinks(server, monkeypatch):
+    monkeypatch.setattr("sglang.multimodal_gen.envs.SGLANG_DIFFUSION_HPU_H3_MAX_REFERENCE_SHORT_EDGE", 0, raising=False)
+    with pytest.raises(ServerCapacityError, match="no reference images"):
+        _admit(fit=False, edge=512)
+    monkeypatch.setattr("sglang.multimodal_gen.envs.SGLANG_DIFFUSION_HPU_H3_MAX_REFERENCE_SHORT_EDGE", 1024, raising=False)
+    with pytest.raises(ServerCapacityError, match="up to a 1024px short edge"):
+        _admit(fit=False)
+    shapes, fitted = _admit(fit=True)
+    assert fitted.reference_image_short_edge == 1024
+    assert min(shapes[0]["width"], shapes[0]["height"]) == 1024
+
+
+# ===== output_mode="still": the 5-frame clip shape, frame 0 delivered as a PNG with no audio =====
+
+STILL_TARGET = {"short_edge": 768, "aspect_ratio": "16:9"}
+
+
+def _still_canonical(task="t2va", conditions=(), target=STILL_TARGET, output_mode="still"):
+    return minimax_h3_validate_canonical_request(
+        task=task,
+        prompt="a red fox in snow",
+        conditions=list(conditions),
+        target=dict(target),
+        seed=7,
+        output_mode=output_mode,
+    )
+
+
+def test_still_intent_is_explicit_and_excludes_a_duration():
+    canonical = _still_canonical()
+    assert canonical["output_mode"] == "still"
+    assert canonical["target"] == STILL_TARGET
+    assert "output_mode" not in _still_canonical(target=TARGET, output_mode=None)
+    with pytest.raises(ValueError, match="duration_seconds is not allowed with output_mode='still'"):
+        _still_canonical(target={**STILL_TARGET, "duration_seconds": 1.0})
+    with pytest.raises(ValueError, match="duration_seconds is required"):
+        _still_canonical(output_mode=None)
+    with pytest.raises(ValueError, match="output_mode"):
+        _still_canonical(output_mode="gif")
+
+
+@pytest.mark.parametrize(
+    ("task", "frame_index", "pixel_index"),
+    [("t2va", None, None), ("fl2va", 0, 0), ("fl2va", -1, 4)],
+)
+def test_still_resolves_the_five_frame_shape(task, frame_index, pixel_index):
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.resolved_plan import (
+        minimax_h3_shape_is_still,
+    )
+
+    conditions = (
+        []
+        if frame_index is None
+        else [{"type": "image", "uri": "/tmp/k.png", "role": "keyframe", "frame_index": frame_index}]
+    )
+    target = STILL_TARGET if task == "t2va" else {"short_edge": 768, "aspect_ratio": "auto"}
+    plan = minimax_h3_resolve_plan(_still_canonical(task=task, conditions=conditions, target=target))
+    assert minimax_h3_shape_is_still(plan.shape)
+    assert (plan.shape["frame_count"], plan.shape["video_latent_t"]) == (5, 2)
+    if pixel_index is not None:
+        assert plan.condition_mask["pixel_frame_indices"] == [pixel_index]
+    clip = minimax_h3_resolve_plan(_still_canonical(target=TARGET, output_mode=None))
+    assert not minimax_h3_shape_is_still(clip.shape)
+
+
+def test_still_request_is_named_and_saved_as_an_image(monkeypatch):
+    import sglang.multimodal_gen.configs.sample.sampling_params as base
+    from sglang.multimodal_gen.configs.sample.sampling_params import DataType
+
+    monkeypatch.setattr(base, "resolve_sequence_shard", lambda *args, **kwargs: False)
+    pipeline_config = SimpleNamespace(
+        task_type=SimpleNamespace(is_image_gen=lambda: False),
+        adjust_num_frames=lambda n: n,
+    )
+    server_args = SimpleNamespace(pipeline_config=pipeline_config, num_gpus=1, comfyui_mode=False)
+    for output_mode, data_type, name in ((None, DataType.VIDEO, "job.mp4"), ("still", DataType.IMAGE, "job.png")):
+        params = MiniMaxH3SamplingParams(prompt="p", output_mode=output_mode)
+        params.data_type = DataType.VIDEO
+        params.output_file_name = "job"
+        params.adjust_frames = False
+        params._adjust_visual_fields(server_args, pipeline_config)
+        assert (params.data_type, params.output_file_name) == (data_type, name)
+
+
+def test_a_five_frame_warmup_runs_as_a_still():
+    def target(num_frames):
+        req = SimpleNamespace(num_frames=17, width=896, height=512)
+        server_args = SimpleNamespace(warmup_num_frames=num_frames, warmup_resolutions=None)
+        return MiniMaxH3SamplingParams._synthetic_warmup_target(req, server_args)
+
+    assert "duration_seconds" not in target(5)
+    assert target(49)["duration_seconds"] == 49 / 24.0
+
+
+def test_still_probe_accepts_only_a_png_of_the_canvas(tmp_path):
+    from PIL import Image
+
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.video_adapter import (
+        _probe_minimax_h3_still_fields,
+    )
+
+    png = tmp_path / "still.png"
+    Image.new("RGB", (1344, 768)).save(png, format="PNG")
+    assert _probe_minimax_h3_still_fields(str(png), expected_size=(1344, 768)) == {"size": "1344x768", "seconds": "0"}
+    with pytest.raises(RuntimeError, match="size does not match"):
+        _probe_minimax_h3_still_fields(str(png), expected_size=(1280, 720))
+    jpeg = tmp_path / "jpeg.png"
+    Image.new("RGB", (64, 64)).save(jpeg, format="JPEG")
+    with pytest.raises(RuntimeError, match="must be a PNG"):
+        _probe_minimax_h3_still_fields(str(jpeg))
+    garbage = tmp_path / "garbage.png"
+    garbage.write_bytes(b"not an image")
+    with pytest.raises(RuntimeError, match="not a readable image"):
+        _probe_minimax_h3_still_fields(str(garbage))
+
+
+def test_still_decoder_keeps_frame_zero_without_audio():
+    from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.decoding import (
+        MiniMaxH3DecodingStage,
+    )
+
+    frames = torch.arange(5, dtype=torch.float32).view(1, 1, 5, 1, 1).expand(1, 3, 5, 2, 2)
+    server_args = SimpleNamespace(pipeline_config=SimpleNamespace(post_decoding=lambda x, _args: x))
+    batch = SimpleNamespace(trajectory_timesteps=None, trajectory_latents=None, rollout_trajectory_data=None,
+                            metrics=None)
+    out = MiniMaxH3DecodingStage._still_output(batch, server_args=server_args, visual_frames=frames)
+    assert tuple(out.output.shape) == (1, 3, 1, 2, 2)
+    assert torch.all(out.output == 0)
+    assert out.audio is None
+    stage = MiniMaxH3DecodingStage.__new__(MiniMaxH3DecodingStage)
+    assert stage.verify_output(out, None).is_valid()
+    clip_without_audio = OutputBatch(output=torch.zeros(1, 3, 5, 2, 2), audio=None)
+    assert not stage.verify_output(clip_without_audio, None).is_valid()

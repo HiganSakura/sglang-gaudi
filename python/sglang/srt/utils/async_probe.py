@@ -76,6 +76,18 @@ def sanitize_nan_logits(logits: torch.Tensor, msg: str = ""):
     torch.nan_to_num_(logits, nan=-1e30, posinf=1e30, neginf=-1e30)
 
 
+def assert_on_device(cond: torch.Tensor, msg: str = "") -> None:
+    """A hard invariant on a device tensor: asynchronous where the device can
+    raise at its next sync point, read back to the host where it cannot."""
+    if cond.device.type == "hpu":
+        # torch._assert_async on a Gaudi tensor raises "RuntimeError: stoi" whatever
+        # the condition (Habana torch 2.11, Synapse 1.24.1; devtools/hpu/op_probe.py).
+        if not bool(cond):
+            raise AssertionError(msg or "device invariant failed")
+        return
+    torch._assert_async(cond, msg)
+
+
 def maybe_assert_async(cond: torch.Tensor, msg: str = ""):
     if not envs.SGLANG_ENABLE_ASYNC_ASSERT.get():
         return

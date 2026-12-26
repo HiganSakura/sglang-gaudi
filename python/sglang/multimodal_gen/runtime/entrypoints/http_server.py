@@ -116,6 +116,7 @@ async def _run_server_warmup_after_http_live(
 async def lifespan(app: FastAPI):
     from sglang.multimodal_gen.runtime.entrypoints.openai.video_api import (
         shutdown_video_jobs,
+        start_video_progress,
     )
     from sglang.multimodal_gen.runtime.scheduler_client import (
         async_scheduler_client,
@@ -130,6 +131,7 @@ async def lifespan(app: FastAPI):
 
     # 2. Start the ZMQ Broker in the background to handle offline requests
     broker_task = asyncio.create_task(run_zeromq_broker(server_args))
+    progress_task = start_video_progress(server_args)
     warmup_task = None
     if server_args.warmup_mode == "server":
         warmup_task = asyncio.create_task(
@@ -159,6 +161,9 @@ async def lifespan(app: FastAPI):
         broker_task.cancel()
         with suppress(asyncio.CancelledError):
             await broker_task
+        progress_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await progress_task
         async_scheduler_client.close()
 
 

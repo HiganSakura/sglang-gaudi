@@ -58,6 +58,15 @@ class Qwen3CoderDetector(BaseFormatDetector):
         # Initialize attributes that were missing in the original PR
         self.current_func_name: Optional[str] = None
 
+        self._inside_tags = [
+            self.tool_call_start_token,
+            self.tool_call_end_token,
+            self.tool_call_prefix,
+            self.function_end_token,
+            self.parameter_prefix,
+            self.parameter_end_token,
+        ]
+
     def has_tool_call(self, text: str) -> bool:
         return self.tool_call_start_token in text
 
@@ -277,7 +286,9 @@ class Qwen3CoderDetector(BaseFormatDetector):
             # -------------------------------------------------------
             # 2. Function Name: <function=name>
             # -------------------------------------------------------
-            if current_slice.startswith(self.tool_call_prefix):
+            if self.is_inside_tool_call and current_slice.startswith(
+                self.tool_call_prefix
+            ):
                 end_angle = current_slice.find(">")
                 if end_angle != -1:
                     func_name = current_slice[len(self.tool_call_prefix) : end_angle]
@@ -305,7 +316,9 @@ class Qwen3CoderDetector(BaseFormatDetector):
             # -------------------------------------------------------
             # 3. Parameter: <parameter=name>value...
             # -------------------------------------------------------
-            if current_slice.startswith(self.parameter_prefix):
+            if self.is_inside_tool_call and current_slice.startswith(
+                self.parameter_prefix
+            ):
                 name_end = current_slice.find(">")
                 if name_end != -1:
                     value_start_idx = name_end + 1
@@ -334,6 +347,16 @@ class Qwen3CoderDetector(BaseFormatDetector):
                         best_cand = min(candidates, key=lambda x: x[0])
                         end_pos = best_cand[0]
                         end_token_len = best_cand[1]
+                        total_len = (name_end + 1) + end_pos + end_token_len
+
+                        # A parameter with no open <function=...> has no call to belong to;
+                        # streaming it would open a tool call without an id or name.
+                        if self.current_func_name is None:
+                            logger.warning(
+                                "qwen3_coder: dropping <parameter> outside a <function>"
+                            )
+                            self.parsed_pos += total_len
+                            continue
 
                         param_name = current_slice[
                             len(self.parameter_prefix) : name_end
@@ -378,8 +401,6 @@ class Qwen3CoderDetector(BaseFormatDetector):
                         )
                         self.current_tool_param_count += 1
 
-                        # Advance cursor
-                        total_len = (name_end + 1) + end_pos + end_token_len
                         self.parsed_pos += total_len
                         continue
 
@@ -389,24 +410,26 @@ class Qwen3CoderDetector(BaseFormatDetector):
             # -------------------------------------------------------
             # 4. Function End: </function>
             # -------------------------------------------------------
-            if current_slice.startswith(self.function_end_token):
-                if not self.json_started:
-                    calls.append(
-                        ToolCallItem(tool_index=self.current_tool_id, parameters="{")
+            if self.is_inside_tool_call and current_slice.startswith(
+                self.function_end_token
+            ):
+                if self.current_func_name is None:
+                    logger.warning(
+                        "qwen3_coder: dropping </function> with no open <function>"
                     )
-                    self.json_started = True
-
-                calls.append(
-                    ToolCallItem(tool_index=self.current_tool_id, parameters="}")
-                )
+                else:
+                    calls.extend(self._close_current_function())
                 self.parsed_pos += len(self.function_end_token)
-                self.current_func_name = None
                 continue
 
             # -------------------------------------------------------
             # 5. Tool Call End: </tool_call>
             # -------------------------------------------------------
-            if current_slice.startswith(self.tool_call_end_token):
+            if self.is_inside_tool_call and current_slice.startswith(
+                self.tool_call_end_token
+            ):
+                # A function left open by a missing </function> still gets valid JSON.
+                calls.extend(self._close_current_function())
                 self.parsed_pos += len(self.tool_call_end_token)
                 self.is_inside_tool_call = False  # [FIX] Exit tool call region
                 continue
@@ -431,14 +454,11 @@ class Qwen3CoderDetector(BaseFormatDetector):
             elif next_open_angle == 0:
                 # Looks like a Tag, but doesn't match any known Tag above
 
-                possible_tags = [
-                    self.tool_call_start_token,
-                    self.tool_call_end_token,
-                    self.tool_call_prefix,
-                    self.function_end_token,
-                    self.parameter_prefix,
-                    self.parameter_end_token,
-                ]
+                possible_tags = (
+                    self._inside_tags
+                    if self.is_inside_tool_call
+                    else [self.tool_call_start_token]
+                )
 
                 is_potential_tag = False
                 for tag in possible_tags:
@@ -472,6 +492,27 @@ class Qwen3CoderDetector(BaseFormatDetector):
 
         normal_text = "".join(normal_text_chunks) if normal_text_chunks else ""
         return StreamingParseResult(calls=calls, normal_text=normal_text)
+
+    def _close_current_function(self) -> List[ToolCallItem]:
+        if self.current_func_name is None:
+            return []
+        calls = []
+        if not self.json_started:
+            calls.append(ToolCallItem(tool_index=self.current_tool_id, parameters="{"))
+            self.json_started = True
+        calls.append(ToolCallItem(tool_index=self.current_tool_id, parameters="}"))
+        self.current_func_name = None
+        return calls
+
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        # Outside a tool call the buffer only holds a possible "<tool_call>" prefix,
+        # which is plain text now that the stream is over.
+        if self.is_inside_tool_call:
+            return StreamingParseResult(calls=self._close_current_function())
+        rest = self._buffer[self.parsed_pos :]
+        self._buffer = ""
+        self.parsed_pos = 0
+        return StreamingParseResult(normal_text=rest)
 
     def supports_structural_tag(self) -> bool:
         return True

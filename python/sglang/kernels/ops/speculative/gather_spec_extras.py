@@ -74,6 +74,15 @@ def gather_spec_extras(
     # kernel addresses it linearly, so normalize layout here (no-op when already
     # contiguous) to avoid a silent wrong-result on a strided index tensor.
     indices = indices.contiguous()
+    if indices.device.type == "hpu":
+        # No Triton on Gaudi: the same row gathers, one index_select a buffer.
+        index = indices.long()
+        return (
+            topk_p_buf.index_select(0, index),
+            topk_index_buf.index_select(0, index),
+            output_tokens_buf.index_select(0, index),
+            hidden_states_buf.index_select(0, index) if hidden_states_buf is not None else None,
+        )
     m = indices.shape[0]
     has_hidden = hidden_states_buf is not None
 

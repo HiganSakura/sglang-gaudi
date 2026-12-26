@@ -574,6 +574,9 @@ class DpFlags(_FlagGroupBase):
     # Hybrid-SSM models materialize idle ranks via the MAX_LEN fabricated-row
     # conversion (set when hf_config has hybrid_override_pattern).
     max_len_with_idle: bool = False
+    # Gaudi runs an idle rank's step as a decode of padding rows (MAX_LEN), so it takes the compiled decode program
+    # and issues the same collectives as a busy rank instead of an eager idle forward.
+    idle_as_decode: bool = False
     # Set while the prefill CUDA graph runner captures; latched by the DP
     # gather/scatter helpers, whose captured geometry needs one shared bucket.
     capturing_prefill_graph: bool = False
@@ -1772,6 +1775,7 @@ _PLATFORM_PROBES: Dict[str, str] = {
     "is_cuda": "is_cuda",
     "is_hip": "is_hip",
     "is_npu": "is_npu",
+    "is_hpu": "is_hpu",
     "is_xpu": "is_xpu",
     "is_musa": "is_musa",
     "is_sm90": "is_sm90_supported",
@@ -1797,9 +1801,22 @@ class PlatformContext:
     Every name maps to a probe in `utils.common`; the probes are
     `lru_cache`-d, so reading through here costs a call and a dict lookup
     (~26 ns) rather than a device query.
+
+    The first read of a name *materialises* it as an ordinary instance
+    attribute, so every later read is a plain attribute load instead of a
+    ``__getattr__`` call.  That matters beyond speed: the Gaudi decode capture
+    traces the decoder layer 40 times, and ``__getattr__`` inlines a
+    ``importlib`` probe Dynamo cannot trace, so a fact read per layer (for
+    example ``get_platform().is_sm90`` in ``_get_hc_stats_stream``) became a
+    graph break per layer and split the compiled step into ~30 regions per
+    layer.  A materialised attribute is guarded by value, which is a constant
+    for the life of the process.
+
+    ``override_platform`` still wins: installing or restoring facts drops the
+    materialised copy so the next read resolves through the override again.
     """
 
-    __slots__ = ("_overrides",)
+    __slots__ = ("_overrides", "__dict__")
 
     def __init__(self) -> None:
         object.__setattr__(self, "_overrides", {})
@@ -1816,7 +1833,15 @@ class PlatformContext:
             return overrides[name]
         from sglang.srt.utils import common as _common
 
-        return getattr(_common, probe)()
+        value = getattr(_common, probe)()
+        object.__setattr__(self, name, value)
+        return value
+
+    def _forget(self, names) -> None:
+        """Drop materialised copies so the next read sees the override again."""
+        namespace = object.__getattribute__(self, "__dict__")
+        for name in names:
+            namespace.pop(name, None)
 
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError(
@@ -1833,6 +1858,9 @@ class PlatformContext:
         previous = {k: overrides[k] for k in facts if k in overrides}
         missing = [k for k in facts if k not in overrides]
         overrides.update(facts)
+        # A fact that has been read once is a plain attribute now; drop it so
+        # the override is what the next reader resolves.
+        self._forget(facts)
         return {"previous": previous, "missing": missing}
 
     def _restore(self, saved: Dict[str, Any]) -> None:
@@ -1840,6 +1868,8 @@ class PlatformContext:
         overrides.update(saved["previous"])
         for k in saved["missing"]:
             overrides.pop(k, None)
+        self._forget(saved["previous"])
+        self._forget(saved["missing"])
 
 
 _PLATFORM = PlatformContext()
@@ -1921,6 +1951,19 @@ def mamba_track_grid(tree_page: int) -> int:
     has to land on the requested ``mamba_track_interval``."""
     return math.lcm(
         mamba_checkpoint_grid(tree_page), get_exec().mamba.mamba_track_interval
+    )
+
+
+def requests_pin_mamba_states() -> bool:
+    """Whether a request locks the cached mamba state it matched while it runs. Not on Gaudi under no_buffer: the
+    copy-on-write from that state, the checkpoint copies and every forward run in order on one compute stream with
+    no overlap scheduler, so a source evicted and reused after its copy was queued is only overwritten after it.
+    Each running request then holds just its own slot, and the radix tree gets every slot the requests leave free."""
+    mamba = get_exec().mamba
+    return not (
+        get_platform().is_hpu
+        and mamba.uses_mamba_radix_cache
+        and not mamba.enable_mamba_extra_buffer
     )
 
 

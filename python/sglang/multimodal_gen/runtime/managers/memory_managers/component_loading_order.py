@@ -159,11 +159,14 @@ def infer_component_weight_size_bytes(component_model_path: str) -> int | None:
 
 def order_component_load_specs(
     component_specs: list[ComponentLoadSpec],
+    load_first: tuple[str, ...] = (),
 ) -> list[ComponentLoadSpec]:
-    # load larger weight payloads before small helpers to reduce startup peak OOMs
+    # load larger weight payloads before small helpers to reduce startup peak OOMs; a pipeline's load_first
+    # components (checkpoint size is not their resident size, e.g. quantized at load) go ahead of all others
     return sorted(
         component_specs,
         key=lambda spec: (
+            spec.load_module_name not in load_first,
             # 1. model size inferred from checkpoints
             -(infer_component_weight_size_bytes(spec.component_model_path) or 0),
             # 2. infer from component name

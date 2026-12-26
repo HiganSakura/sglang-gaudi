@@ -10,6 +10,13 @@
 
 </div>
 
+> **Gaudi/HPU fork:** This repository adds Intel Gaudi2/HPU support on top of
+> upstream SGLang (base `588049fe2e`, 2026-09-27), including DeepSeek-V4.1,
+> Qwen3.8/Qwen4 AOT, and MiniMax-H3 diffusion paths. See
+> [`GAUDI_HPU.md`](GAUDI_HPU.md) for scope, status, and third-party notes.
+> Vendor SDKs and vendor source trees are not included; see
+> [`3rdparty/README.md`](3rdparty/README.md).
+
 --------------------------------------------------------------------------------
 
 <p align="center">

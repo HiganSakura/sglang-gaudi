@@ -121,6 +121,11 @@ logger = logging.getLogger(__name__)
 
 _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
 _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
+# Rendered prompts this long are encoded a chat-template turn at a time (split before the turn marker, a special
+# token, so the pieces encode to the same ids as the whole), each turn's ids cached by its text: an agent session
+# re-sends its whole conversation every turn and only the new turns need encoding. Sized in characters of cached text.
+_SEGMENT_ENCODE_MIN_CHARS = 32768
+_SEGMENT_CACHE_MAX_CHARS = 64 << 20
 
 
 def normalize_tool_content(role: str, content):
@@ -295,6 +300,10 @@ class OpenAIServingChat(OpenAIServingBase):
                     self.reasoning_parser,
                     e,
                 )
+        self._reasoning_markers_stripped = _markers_stripped_by_decode(
+            tokenizer=self.tokenizer_manager.tokenizer,
+            detector=self._reasoning_detector,
+        )
 
         # Get default sampling parameters from model's generation config
         self.default_sampling_params = (
@@ -371,6 +380,76 @@ class OpenAIServingChat(OpenAIServingBase):
         self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
             OrderedDict()
         )
+        self._segment_cache: OrderedDict[str, tuple[int, ...]] = OrderedDict()
+        self._segment_cache_chars = 0
+        self._segment_marker = self._probe_segment_marker()
+
+    def _mm_takes_token_ids(self, image_data, video_data, audio_data) -> bool:
+        """An image-only request whose MM processor takes the chat template's token ids
+        (``accepts_token_ids_with_images``): sent as ids, never decoded and re-tokenized."""
+        processor = getattr(self.tokenizer_manager, "mm_processor", None)
+        return bool(
+            image_data
+            and not video_data
+            and not audio_data
+            and getattr(processor, "accepts_token_ids_with_images", False)
+        )
+
+    def _probe_segment_marker(self) -> Optional[str]:
+        """The chat template's turn marker when encoding a rendered prompt a turn at a time gives the same ids as
+        encoding it whole (the marker is an added special token the tokenizer splits on), else None."""
+        try:
+            tokenizer = self.tokenizer_manager.tokenizer
+            marker = "<|im_start|>"
+            if marker not in getattr(tokenizer, "get_vocab", lambda: {})():
+                return None
+            probe = [
+                {"role": "system", "content": "Be brief.  "},
+                {"role": "user", "content": "x = 1\n\nfor i in range(3):\n    print(i)  "},
+                {"role": "assistant", "content": " ok"},
+                {"role": "user", "content": "\u4f60\u597d, again?"},
+            ]
+            rendered = tokenizer.apply_chat_template(
+                probe, tokenize=False, add_generation_prompt=True, return_dict=False
+            )
+            kwargs = {"add_special_tokens": False} if self._tokenizer_auto_adds_specials else {}
+            pieces = self._split_turns(rendered, marker)
+            if len(pieces) < 4:
+                return None
+            whole = list(tokenizer.encode(rendered, **kwargs))
+            joined = [t for piece in pieces for t in tokenizer.encode(piece, **kwargs)]
+            return marker if whole == joined else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _split_turns(text: str, marker: str) -> List[str]:
+        parts = text.split(marker)
+        return [parts[0]] * bool(parts[0]) + [marker + part for part in parts[1:]]
+
+    def _encode_rendered_prompt(self, rendered: str, encode_kwargs: Dict[str, Any]) -> List[int]:
+        """``tokenizer.encode(rendered)``, a chat-template turn at a time from the turn cache for long prompts."""
+        tokenizer = self.tokenizer_manager.tokenizer
+        marker = self._segment_marker
+        if marker is None or len(rendered) < _SEGMENT_ENCODE_MIN_CHARS:
+            return tokenizer.encode(rendered, **encode_kwargs)
+        cache = self._segment_cache
+        key_suffix = "\x00" + repr(sorted(encode_kwargs.items()))
+        ids: List[int] = []
+        for piece in self._split_turns(rendered, marker):
+            key = piece + key_suffix
+            hit = cache.get(key)
+            if hit is None:
+                hit = tuple(tokenizer.encode(piece, **encode_kwargs))
+                cache[key] = hit
+                self._segment_cache_chars += len(key)
+                while self._segment_cache_chars > _SEGMENT_CACHE_MAX_CHARS and len(cache) > 1:
+                    old, _ = cache.popitem(last=False)
+                    self._segment_cache_chars -= len(old)
+            else:
+                cache.move_to_end(key)
+            ids.extend(hit)
+        return ids
 
     def _probe_prompt_text_round_trip(self) -> bool:
         """Does rendering the chat template to text and re-encoding lose anything?
@@ -1141,8 +1220,23 @@ class OpenAIServingChat(OpenAIServingBase):
                 or processed_messages.audio_data
             )
         )
+        # Without media there is nothing for the MM processor to expand: send the ids the chat template was already
+        # encoded to, rather than decoding them to text for the tokenizer manager to encode again (two full passes
+        # over an agent session's whole conversation every turn).
+        has_media = bool(
+            processed_messages.image_data
+            or processed_messages.video_data
+            or processed_messages.audio_data
+        )
+        if has_media and self._mm_takes_token_ids(
+            processed_messages.image_data,
+            processed_messages.video_data,
+            processed_messages.audio_data,
+        ) and isinstance(processed_messages.prompt_ids, list) and processed_messages.prompt_ids:
+            return "input_ids", processed_messages.prompt_ids
         if (
             is_multimodal
+            and has_media
             and not chat_encoding.spec_renders_prompt_ids(self.chat_encoding_spec)
             and not prefers_prompt_ids
         ):
@@ -1666,6 +1760,9 @@ class OpenAIServingChat(OpenAIServingBase):
                         request.reasoning_effort,
                     )
 
+            has_media = bool(image_data or video_data or audio_data)
+            if has_media and self._mm_takes_token_ids(image_data, video_data, audio_data):
+                has_media = False  # the ids go to the engine as they are: no decode, and the turn cache applies
             # Split apply_chat_template(tokenize=True) into render + encode so we
             # can skip add_special_tokens=False on tokenizers that don't auto-add
             # specials (Kimi-like, OpenAI-chat analogue of #25265). Chat
@@ -1682,7 +1779,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     tools=tools,
                     template_kwargs=extra_template_kwargs,
                     encode_kwargs=encode_kwargs,
-                    use_cache=is_multimodal,
+                    use_cache=is_multimodal and has_media,
                 )
             except Exception:
                 # If the first attempt fails, try with flat function-only format.
@@ -1698,7 +1795,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         tools=tools,
                         template_kwargs=extra_template_kwargs,
                         encode_kwargs=encode_kwargs,
-                        use_cache=is_multimodal,
+                        use_cache=is_multimodal and has_media,
                     )
                 except _CHAT_TEMPLATE_CLIENT_ERRORS as template_error:
                     # Template errors (e.g., from raise_exception in Jinja templates)
@@ -1714,7 +1811,11 @@ class OpenAIServingChat(OpenAIServingBase):
                 # The cached decode corresponds to prompt_ids before the prefix.
                 decoded_prompt = None
 
-            if is_multimodal:
+            if (
+                is_multimodal
+                and has_media
+                and not self._mm_takes_token_ids(image_data, video_data, audio_data)
+            ):
                 prompt = (
                     decoded_prompt
                     if decoded_prompt is not None
@@ -1791,9 +1892,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 return_dict=False,
                 **template_kwargs,
             )
-            prompt_ids = self.tokenizer_manager.tokenizer.encode(
-                rendered_prompt, **encode_kwargs
-            )
+            prompt_ids = self._encode_rendered_prompt(rendered_prompt, encode_kwargs)
         decoded_prompt = (
             self.tokenizer_manager.tokenizer.decode(prompt_ids)
             if cache_key is not None
@@ -2756,6 +2855,8 @@ class OpenAIServingChat(OpenAIServingBase):
         Some reasoning parsers rely on special-token delimiters that would be
         removed during detokenization when ``skip_special_tokens=True``.
         """
+        if self._reasoning_markers_stripped:
+            request.skip_special_tokens = False
         if self.reasoning_parser == "apertus2509":
             request.skip_special_tokens = False
         if self.reasoning_parser == "kimi_k3" or self.chat_encoding_spec == "kimi_k3":
@@ -3193,3 +3294,20 @@ class OpenAIServingChat(OpenAIServingBase):
             return f"data: {chunk.model_dump_json()}\n\n"
 
         return None
+
+
+def _markers_stripped_by_decode(*, tokenizer, detector) -> bool:
+    """Whether decoding with skip_special_tokens drops the detector's think markers.
+
+    Tokenizers that register <think>/</think> as special tokens (Qwen4) lose them,
+    and the reasoning parser then never sees the end of the reasoning.
+    """
+    if tokenizer is None or detector is None:
+        return False
+    for marker in (detector.think_start_token, detector.think_end_token):
+        if not marker:
+            continue
+        ids = tokenizer.encode(marker, add_special_tokens=False)
+        if ids and tokenizer.decode(ids, skip_special_tokens=True) == "":
+            return True
+    return False

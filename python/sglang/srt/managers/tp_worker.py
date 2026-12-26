@@ -64,6 +64,7 @@ from sglang.srt.utils.hf_transformers_utils import (
     get_tokenizer,
     get_tokenizer_from_processor,
 )
+from sglang.srt.utils.nvtx_utils import profile_range
 from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
 from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 
@@ -605,6 +606,9 @@ class TpModelWorker(BaseTpWorker):
         *,
         capture_hidden_mode: Optional[CaptureHiddenMode] = None,
     ) -> GenerationBatchResult:
+        from sglang.srt.hardware_backend.hpu.lazy import flush_lazy_graph as _fl4
+
+        _fl4("E-preinitnew")
         # Get forward batch from schedule batch
         if batch is not None:
             # update the consumer index of hicache to the running batch
@@ -618,12 +622,13 @@ class TpModelWorker(BaseTpWorker):
                 # Replay reads restored main/indexer KV before the normal extend.
                 run_encoder_swa_replay(self, batch)
 
-            forward_batch = ForwardBatch.init_new(
-                batch,
-                self.model_runner,
-                capture_hidden_mode=capture_hidden_mode,
-                return_hidden_states_before_norm=False,
-            )
+            with profile_range("TpModelWorker.init_new"):
+                forward_batch = ForwardBatch.init_new(
+                    batch,
+                    self.model_runner,
+                    capture_hidden_mode=capture_hidden_mode,
+                    return_hidden_states_before_norm=False,
+                )
         else:
             # FIXME(lsyin): unify the interface of forward_batch
             assert forward_batch is not None
@@ -638,20 +643,22 @@ class TpModelWorker(BaseTpWorker):
             return self._forward_batch_generation_dllm(forward_batch, batch)
 
         if self.pp_group.is_last_rank:
-            out = self.model_runner.forward(
-                forward_batch,
-                pp_proxy_tensors=pp_proxy_tensors,
-            )
+            with profile_range("TpModelWorker.model_forward"):
+                out = self.model_runner.forward(
+                    forward_batch,
+                    pp_proxy_tensors=pp_proxy_tensors,
+                )
             logits_output, can_run_cuda_graph = out.logits_output, out.can_run_graph
-            batch_result = GenerationBatchResult(
-                logits_output=logits_output,
-                can_run_cuda_graph=can_run_cuda_graph,
-                expert_distribution_metrics=out.expert_distribution_metrics,
-                routed_experts_output=out.routed_experts_output,
-                indexer_topk_output=out.indexer_topk_output,
-            )
+            with profile_range("TpModelWorker.batch_result"):
+                batch_result = GenerationBatchResult(
+                    logits_output=logits_output,
+                    can_run_cuda_graph=can_run_cuda_graph,
+                    expert_distribution_metrics=out.expert_distribution_metrics,
+                    routed_experts_output=out.routed_experts_output,
+                    indexer_topk_output=out.indexer_topk_output,
+                )
 
-            capture_pre_sample_logits(batch, forward_batch, logits_output)
+                capture_pre_sample_logits(batch, forward_batch, logits_output)
 
             if is_verify:
                 # Skip sampling; spec_v2 worker fires its own publish post-verify.
@@ -683,9 +690,10 @@ class TpModelWorker(BaseTpWorker):
 
             if not forward_batch.is_prefill_only:
                 # For normal requests, sample the next token ids.
-                batch_result.next_token_ids = self.model_runner.sample(
-                    logits_output, forward_batch
-                )
+                with profile_range("TpModelWorker.sample"):
+                    batch_result.next_token_ids = self.model_runner.sample(
+                        logits_output, forward_batch
+                    )
             else:
                 # For prefill-only requests, create dummy token IDs on CPU
                 # The size should match the batch size (number of sequences), not total tokens

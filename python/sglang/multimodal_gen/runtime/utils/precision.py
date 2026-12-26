@@ -12,12 +12,13 @@ from sglang.multimodal_gen.runtime.utils.precision_types import PRECISION_TO_TYP
 
 def precision_to_dtype(precision: str, field_name: str = "precision") -> torch.dtype:
     try:
-        return PRECISION_TO_TYPE[precision]
+        dtype = PRECISION_TO_TYPE[precision]
     except KeyError as exc:
         raise ValueError(
             f"Unsupported {field_name}={precision!r}; "
             f"expected one of {sorted(PRECISION_TO_TYPE)}"
         ) from exc
+    return current_platform.resolve_dtype(dtype)
 
 
 def resolve_precision(

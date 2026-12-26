@@ -21,6 +21,7 @@ from sglang.multimodal_gen.runtime.distributed import (
 )
 from sglang.multimodal_gen.runtime.distributed.group_coordinator import GroupCoordinator
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    get_replica_slice_group,
     use_tensor_parallel_group,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
@@ -41,6 +42,8 @@ def get_folding_tp_group(config: EncoderConfig):
         # the ranks serving this rank's pipeline replica (== world when
         # dp_size is 1); the shape-independent choice for explicit folding
         return get_replica_group()
+    if mode == "replica_slices":
+        return get_replica_slice_group(config.parallel_folding_size)
     if mode is None:
         return get_tp_group()
     raise ValueError(f"Unsupported encoder folding mode: {mode!r}")
@@ -76,15 +79,30 @@ def _encoder_dims(config: EncoderConfig):
 
 def _encoder_dims_divide(config: EncoderConfig, group_size: int) -> bool:
     """Whether the encoder's heads and MLP evenly divide the fold group -- a hard
-    requirement to shard (fold) it at all, regardless of whether it is worth it."""
+    requirement to shard (fold) it at all, regardless of whether it is worth it.
+    A vision tower sharded on the same group (``vision_config``) and grouped KV
+    heads must divide too."""
     _, heads, inter = _encoder_dims(config)
-    return (
+    if not (
         group_size > 1
         and heads is not None
         and heads % group_size == 0
         and inter is not None
         and inter % group_size == 0
-    )
+    ):
+        return False
+    kv_heads = getattr(config, "num_key_value_heads", None)
+    if isinstance(kv_heads, int) and kv_heads > 0 and kv_heads % group_size:
+        return False
+    vision = getattr(config, "vision_config", None)
+    if vision is not None and not isinstance(vision, dict):
+        vision = vars(vision)
+    if vision:
+        for name in ("num_heads", "num_attention_heads", "intermediate_size"):
+            value = vision.get(name)
+            if isinstance(value, int) and value > 0 and value % group_size:
+                return False
+    return True
 
 
 def encoder_folding_worthwhile(config: EncoderConfig, group_size: int) -> bool:
@@ -140,6 +158,21 @@ def finalize_encoder_folding(
     if policy == "fold":
         # explicit: shard whenever the dims allow, topology is the caller's call
         keep = _encoder_dims_divide(config, group.world_size)
+        if not keep and config.parallel_folding_mode == "replica":
+            # Dims that do not split the whole replica (64 heads over 6 ranks) fold over the widest equal slices of
+            # it they do split; each slice holds its own copy.
+            size = next(
+                (
+                    size
+                    for size in range(group.world_size - 1, 1, -1)
+                    if group.world_size % size == 0 and _encoder_dims_divide(config, size)
+                ),
+                None,
+            )
+            if size is not None:
+                config.parallel_folding_mode = "replica_slices"
+                config.parallel_folding_size = size
+                return
     elif policy == "auto":
         # a batched encode prefers dp (one all_gather) over folding (an
         # all_reduce per layer), so leave a dp-capable encoder unsharded

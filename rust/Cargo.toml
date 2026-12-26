@@ -6,7 +6,7 @@ members = [
     "sglang-renderer",
     "sglang-server"
 ]
-exclude = ["sglang-radix-tree"]
+exclude = ["sglang-hpu-kv-tier", "sglang-hpu-moe", "sglang-radix-tree"]
 
 [workspace.metadata.sglang]
 # Extension crates that intentionally cannot share this workspace's dependency

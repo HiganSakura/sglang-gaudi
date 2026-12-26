@@ -1,0 +1,16 @@
+# Custom-op calls observed during one served decode step, with the exact
+# shapes and dtypes they were given.
+#
+# Captured with SGLANG_HPU_DSV4_LOG_OP_SHAPES=1 (see dsv4/ops.py), which
+# prints every call through the ops wrappers. These are the input
+# signatures a declaration has to reproduce, and there is no other way to
+# get them: the recipes the bridge writes carry shapes but not the GUIDs
+# they belong to, and the kernel database publishes GUIDs but not their
+# signatures.
+#
+# One line per distinct call, in op(args...) form.
+custom_deepseek_v41_compressor_pair_bf16_gaudi2((8, 512):torch.float32, (8, 512):torch.float32, (1, 512):torch.float32, (1, 512):torch.float32, (1,):torch.int32)
+custom_deepseek_v41_kv_norm_rope_bf16_gaudi2((1, 512):torch.bfloat16, (512,):torch.bfloat16, (1,):torch.int32, (512, 64):torch.float32, 1e-20)
+custom_deepseek_v4_sparse_attn_bf16_gaudi2((1, 8, 512):torch.bfloat16, (256, 512):torch.bfloat16, (1, 128):torch.int32, (8,):torch.float32, (1,):torch.float32)
+custom_deepseek_v4_sparse_attn_bf16_gaudi2((5, 8, 512):torch.bfloat16, (256, 512):torch.bfloat16, (5, 128):torch.int32, (8,):torch.float32, (1,):torch.float32)
+custom_deepseek_v4_sparse_attn_bf16_gaudi2((5, 8, 512):torch.bfloat16, (2816, 512):torch.bfloat16, (5, 640):torch.int32, (8,):torch.float32, (1,):torch.float32)

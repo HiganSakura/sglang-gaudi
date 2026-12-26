@@ -24,7 +24,6 @@ from typing import TYPE_CHECKING, Callable, List, NamedTuple, Optional
 import torch
 
 from sglang.srt.mem_cache.hicache_storage import (
-    STORAGE_BATCH_SIZE,
     HiCacheStorageConfig,
     HiCacheStorageExtraInfo,
     PoolName,
@@ -294,7 +293,6 @@ class HiCacheController:
         write_policy: str = "write_through_selective",
         io_backend: str = "",
         storage_backend: Optional[str] = None,
-        prefetch_threshold: int = 256,
         model_name: Optional[str] = None,
         storage_backend_extra_config: Optional[dict] = None,
         enable_storage_metrics: bool = False,
@@ -371,7 +369,6 @@ class HiCacheController:
             try:
                 self.attach_storage_backend(
                     storage_backend=storage_backend,
-                    prefetch_threshold=prefetch_threshold,
                     model_name=model_name,
                     storage_backend_extra_config=storage_backend_extra_config,
                 )
@@ -520,7 +517,6 @@ class HiCacheController:
     def attach_storage_backend(
         self,
         storage_backend: str,
-        prefetch_threshold: int = 256,
         model_name: Optional[str] = None,
         storage_backend_extra_config: Optional[dict] = None,
     ):
@@ -567,8 +563,6 @@ class HiCacheController:
             self.storage_backend.register_mem_pool_host(self.storage_host_pool)
 
             self.enable_storage = True
-            # todo: threshold policy for prefetching
-            self.prefetch_threshold = max(prefetch_threshold, self.page_size)
             if self.host_memory_mode == "buffer_only":
                 # The whole pool is transient staging; loads may fill it up
                 # to this fraction, and the tree's write flush gate yields
@@ -1050,6 +1044,11 @@ class HiCacheController:
     def _generic_page_get(
         self, operation, hash_values, host_indices, extra_info=None
     ) -> int:
+        if self.storage_host_pool.get_dummy_flat_data_page().numel() == 0:
+            # A virtual pool (DeepSeek-V4.1's anchor) has no bytes to read; its component transfers carry the page and clamp
+            # the result.  Reading an empty page here failed the whole transfer, so the load was queued and never applied
+            # (SERVING_PERFORMANCE.md 630).
+            return len(hash_values)
         dummy_page_dst = [
             self.storage_host_pool.get_dummy_flat_data_page() for _ in hash_values
         ]
@@ -1082,14 +1081,16 @@ class HiCacheController:
         ]
         all_success = True
         completed_pages = 0
-        for i in range(0, len(operation.hash_value), STORAGE_BATCH_SIZE):
+        for i in range(0, len(operation.hash_value), self.storage_backend.batch_pages):
             # When an error is occurred, we should keep looping and produce the same number of
             # PrefetchAck as other ranks do, because prefetch_sync_thread (i.e. consumer of
             # prefetch_sync_queue) perform reduce on the results.  This is so tricky.
             if all_success and operation.is_terminated():
                 all_success = False
             if all_success:
-                batch_hashes = operation.hash_value[i : i + STORAGE_BATCH_SIZE]
+                batch_hashes = operation.hash_value[
+                    i : i + self.storage_backend.batch_pages
+                ]
                 batch_host_indices = operation.host_indices[
                     i * self.page_size : (i + len(batch_hashes)) * self.page_size
                 ]
@@ -1210,8 +1211,8 @@ class HiCacheController:
         )
         operation.all_hash_values = page_hashes
 
-        for start in range(0, len(page_hashes), STORAGE_BATCH_SIZE):
-            batch_hashes = page_hashes[start : start + STORAGE_BATCH_SIZE]
+        for start in range(0, len(page_hashes), self.storage_backend.batch_pages):
+            batch_hashes = page_hashes[start : start + self.storage_backend.batch_pages]
             extra_info = HiCacheStorageExtraInfo(prefix_keys=prefix_keys)
             hit_page_num = self.storage_backend.batch_exists(batch_hashes, extra_info)
             hash_value.extend(batch_hashes[:hit_page_num])
@@ -1290,8 +1291,8 @@ class HiCacheController:
     def _page_backup(self, operation):
         # Backup batch by batch
         prefix_keys = operation.prefix_keys
-        for i in range(0, len(operation.hash_value), STORAGE_BATCH_SIZE):
-            batch_hashes = operation.hash_value[i : i + STORAGE_BATCH_SIZE]
+        for i in range(0, len(operation.hash_value), self.storage_backend.batch_pages):
+            batch_hashes = operation.hash_value[i : i + self.storage_backend.batch_pages]
             batch_host_indices = operation.host_indices[
                 i * self.page_size : (i + len(batch_hashes)) * self.page_size
             ]

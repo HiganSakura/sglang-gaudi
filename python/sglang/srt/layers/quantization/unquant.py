@@ -1266,6 +1266,40 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
 
         return self.runner.run(dispatch_output, layer)
 
+    def forward_hpu(
+        self,
+        layer: torch.nn.Module,
+        dispatch_output: StandardDispatchOutput,
+    ) -> CombineInput:
+        from sglang.srt.hardware_backend.hpu.moe_bf16 import routed_experts
+        from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+
+        if dispatch_output.hidden_states.device.type != "hpu":
+            # Host tensors on a Gaudi host: the CPU reference run of a card's model.
+            return self.forward_cpu(layer, dispatch_output)
+        config = self.moe_runner_config
+        if (
+            config.activation != "silu"
+            or config.gemm1_alpha is not None
+            or config.apply_router_weight_on_input
+            or getattr(layer, "w13_weight_bias", None) is not None
+            or layer.moe_ep_size > 1
+        ):
+            raise NotImplementedError(
+                "Gaudi BF16 experts are bias-free SwiGLU with routing weights on the output, on one expert group: "
+                f"{config.activation=} {config.gemm1_alpha=} {config.apply_router_weight_on_input=} "
+                f"{layer.moe_ep_size=}"
+            )
+        topk_weights, topk_ids, _ = dispatch_output.topk_output
+        output = routed_experts(
+            hidden_states=dispatch_output.hidden_states,
+            w13=layer.w13_weight,
+            w2=layer.w2_weight,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+        )
+        return StandardCombineInput(hidden_states=output)
+
     def forward_tpu(self, *args, **kwargs) -> CombineInput:
         raise NotImplementedError("The TPU backend currently does not support MoE.")
 

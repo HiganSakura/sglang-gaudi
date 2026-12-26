@@ -6,6 +6,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
+from sglang.srt.utils import is_hpu
+
+_is_hpu = is_hpu()
 
 
 class HyperConnectionConfig(msgspec.Struct, frozen=True):
@@ -134,19 +137,20 @@ class GatedResidual(HyperConnectionBase):
             norm_dim, eps=self.config.rms_norm_eps, group_size=norm_group_size
         )
 
+        # fuse_inject_into_down: [hc_lowrank + hc_count, hc_count * hidden_size], whose rows the two weights view. A
+        # buffer, so it is named like the weights (Gaudi's step replay binds named tensors by address).
+        self.register_buffer("_down_inject_weight", None, persistent=False)
         if use_mix:
             self.input_mix_weight_down = nn.Linear(
                 self.hidden_size * self.hc_count,
                 self.config.hc_lowrank,
                 bias=False,
-                device=torch.get_device_module().current_device(),
                 dtype=config.params_dtype,
             )
             self.input_mix_weight_up = nn.Linear(
                 self.config.hc_lowrank,
                 self.hc_count * self.hidden_size,
                 bias=False,
-                device=torch.get_device_module().current_device(),
                 dtype=config.params_dtype,
             )
             lowrank = self.config.hc_lowrank
@@ -166,7 +170,6 @@ class GatedResidual(HyperConnectionBase):
                 self.hidden_size * self.hc_count,
                 self.hc_count,
                 bias=False,
-                device=torch.get_device_module().current_device(),
                 dtype=config.params_dtype,
             )
             # hc_combine rejects other shapes; device and dtype are checked per call.
@@ -188,9 +191,22 @@ class GatedResidual(HyperConnectionBase):
             hc: int,
             hs: int,
         ) -> torch.Tensor:
-            input_mix_weight = F.silu(
-                F.linear(hyper_input_normed, input_mix_weight_down) / hc
+            return _mix_from_down(
+                F.linear(hyper_input_normed, input_mix_weight_down),
+                hyper_input_normed,
+                input_mix_weight_up,
+                hc,
+                hs,
             )
+
+        def _mix_from_down(
+            down: torch.Tensor,
+            hyper_input_normed: torch.Tensor,
+            input_mix_weight_up: torch.Tensor,
+            hc: int,
+            hs: int,
+        ) -> torch.Tensor:
+            input_mix_weight = F.silu(down / hc)
             input_mix_weight = F.linear(input_mix_weight, input_mix_weight_up)
             input_mix_weight = torch.sigmoid(input_mix_weight)
             input_mix_weight = input_mix_weight.unflatten(-1, (hc, hs))
@@ -207,17 +223,97 @@ class GatedResidual(HyperConnectionBase):
             hc: int,
             hs: int,
         ) -> torch.Tensor:
-            R = residual.unflatten(-1, (hc, hs))
-            block_inject_weight_out = 2 * torch.sigmoid(
-                F.linear(normed_residual, block_inject_weight) / hc
+            return _combine_from_inject(
+                block_output,
+                residual,
+                F.linear(normed_residual, block_inject_weight),
+                hc,
+                hs,
             )
+
+        def _combine_from_inject(
+            block_output: torch.Tensor,
+            residual: torch.Tensor,
+            inject: torch.Tensor,
+            hc: int,
+            hs: int,
+        ) -> torch.Tensor:
+            R = residual.unflatten(-1, (hc, hs))
+            block_inject_weight_out = 2 * torch.sigmoid(inject / hc)
             injection = block_output.unsqueeze(-2) * block_inject_weight_out.unsqueeze(
                 -1
             )
             return (R + injection).flatten(-2)
 
-        self._mix_compute = torch.compile(_mix_compute)
-        self._combine_compute = torch.compile(_combine_compute)
+        if _is_hpu:
+            # Inductor has no Gaudi device (its pattern init raises); eager, like the
+            # rest of the Qwen4 layer there (Qwen4ExpModel._init_hpu_execution).
+            self._mix_compute = _mix_compute
+            self._combine_compute = _combine_compute
+        else:
+            self._mix_compute = torch.compile(_mix_compute)
+            self._combine_compute = torch.compile(_combine_compute)
+        # The halves of the two above around one projection each (fuse_inject_into_down; tensor-op path).
+        self._mix_from_down = _mix_from_down
+        self._combine_from_inject = _combine_from_inject
+
+    def fuse_inject_into_down(self) -> None:
+        """One GEMM for the mix's down projection and the combine's inject gate, which both read the mix's normed
+        input: the two weights become row views of one tensor (no extra memory), and :meth:`mix` hands the gate's
+        logits to :meth:`combine` in its residual. For the tensor-op path (Gaudi), after the weights are loaded."""
+        if self._down_inject_weight is not None:
+            return
+        down = self.input_mix_weight_down.weight
+        inject = self.block_inject_weight.weight
+        fused = torch.cat([down.data, inject.data], dim=0)
+        rows = down.shape[0]
+        down.data = fused[:rows]
+        inject.data = fused[rows:]
+        self._down_inject_weight = fused
+        # Gaudi decode: the hc_* TPC kernels around the two GEMMs (hardware_backend/hpu/hc_fused.py).
+        self._hc_fused = _is_hpu and self.config.hc_per_branch_norm
+        if self._hc_fused:
+            from sglang.srt.hardware_backend.hpu import hc_fused
+
+            hc_fused.load()
+            if self.hc_norm.weight.dtype != torch.bfloat16:
+                raise RuntimeError(f"hc_* kernels take a BF16 norm weight, got {self.hc_norm.weight.dtype}")
+
+    def _hc_kernels(self, tokens: int) -> bool:
+        if not getattr(self, "_hc_fused", False):
+            return False
+        from sglang.srt.hardware_backend.hpu import hc_fused
+
+        return 0 < tokens <= hc_fused.MAX_TOKENS
+
+    def _mix_normed(self, hyper_input: torch.Tensor, hyper_input_normed: torch.Tensor):
+        """The mix after its norm on Gaudi's kernels: the down/inject GEMM, SiLU, the up GEMM, then hc_mix. The
+        residual also carries the whole projection, which hc_combine_norm reads the inject logits from."""
+        from sglang.srt.hardware_backend.hpu import hc_fused
+
+        projected = F.linear(hyper_input_normed, self._down_inject_weight)
+        lowrank = self.config.hc_lowrank
+        up = F.linear(F.silu(projected[..., :lowrank] / self.hc_count), self.input_mix_weight_up.weight)
+        mixed_input = hc_fused.mix(up, hyper_input_normed)
+        return mixed_input, (hyper_input, hyper_input_normed, projected[..., lowrank:], projected)
+
+    def combine_mix(self, block_output: torch.Tensor, residuals, next_connection: "GatedResidual"):
+        """``next_connection.mix(self.combine(block_output, residuals))``; on Gaudi's kernels the combine and the next
+        mix's norm are one node (hc_combine_norm)."""
+        tokens = block_output.shape[0]
+        if len(residuals) == 4 and next_connection._hc_kernels(tokens):
+            from sglang.srt.hardware_backend.hpu import hc_fused
+
+            hyper, normed = hc_fused.combine_norm(
+                residuals[0],
+                block_output.to(self.params_dtype).contiguous(),
+                residuals[3],
+                next_connection.hc_norm.weight,
+                self.hidden_size,
+                next_connection.hc_norm.variance_epsilon,
+            )
+            return next_connection._mix_normed(hyper, normed)
+        return next_connection.mix(self.combine(block_output, residuals))
 
     def mix(self, hyper_input: torch.Tensor):
         assert hyper_input.shape[-1] == self.hc_count * self.hidden_size
@@ -227,12 +323,30 @@ class GatedResidual(HyperConnectionBase):
             )
             return mixed_input, (hyper_input, hyper_input)
 
+        if self._hc_kernels(hyper_input.shape[0]):
+            from sglang.srt.hardware_backend.hpu import hc_fused
+
+            hyper_input_normed = hc_fused.norm(
+                hyper_input.contiguous(), self.hc_norm.weight, self.hidden_size, self.hc_norm.variance_epsilon
+            )
+            return self._mix_normed(hyper_input, hyper_input_normed)
         if self.config.hc_per_branch_norm:
             hyper_input_normed = self.hc_norm(hyper_input)
         else:
             hyper_input_normed = self.hc_norm(
                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
             ).flatten(-2)
+        if self._down_inject_weight is not None:
+            projected = F.linear(hyper_input_normed, self._down_inject_weight)
+            lowrank = self.config.hc_lowrank
+            mixed_input = self._mix_from_down(
+                projected[..., :lowrank],
+                hyper_input_normed,
+                self.input_mix_weight_up.weight,
+                self.hc_count,
+                self.hidden_size,
+            ).to(self.params_dtype)
+            return mixed_input, (hyper_input, hyper_input_normed, projected[..., lowrank:])
         if (
             self._jit_mix_ok
             and hyper_input_normed.is_cuda
@@ -278,11 +392,16 @@ class GatedResidual(HyperConnectionBase):
         return mixed_input, (hyper_input, hyper_input_normed)
 
     def combine(self, block_output: torch.Tensor, residuals) -> torch.Tensor:
-        hyper_input, hyper_input_normed = residuals
+        # (hyper_input, hyper_input_normed), and the inject gate's logits after fuse_inject_into_down.
+        hyper_input, hyper_input_normed, *inject = residuals
         assert hyper_input.shape[-1] == self.hc_count * self.hidden_size
         assert block_output.shape[-1] == self.hidden_size
         if block_output.shape[0] == 0:
             return hyper_input.to(self.params_dtype)
+        if inject:
+            return self._combine_from_inject(
+                block_output, hyper_input, inject[0], self.hc_count, self.hidden_size
+            ).to(self.params_dtype)
 
         if (
             self._jit_combine_ok

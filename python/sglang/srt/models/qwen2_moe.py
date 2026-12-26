@@ -101,6 +101,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_hip,
+    is_hpu,
     is_npu,
     make_layers,
     use_intel_amx_backend,
@@ -113,6 +114,7 @@ logger = logging.getLogger(__name__)
 
 _is_cuda = is_cuda()
 _is_cpu = is_cpu()
+_is_hpu = is_hpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_hip = is_hip()
 _is_npu = is_npu()
@@ -826,6 +828,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             self.shared_expert_gate is not None
             and not use_intel_amx_backend(self.shared_expert_gate)
             and not is_npu()
+            # The fused gate is a Triton kernel; Gaudi gates in tensor ops.
+            and not _is_hpu
         )
 
         if hidden_states.shape[0] == 0:

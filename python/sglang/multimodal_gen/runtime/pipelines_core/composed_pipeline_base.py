@@ -86,6 +86,8 @@ class ComposedPipelineBase(ABC):
     # should contains only the modules to be loaded
     _required_config_modules: list[str] = []
     _unfiltered_required_config_modules: tuple[str, ...] = ()
+    # Components loaded before every other one, whatever their checkpoint size (order_component_load_specs).
+    _component_load_first: tuple[str, ...] = ()
     _extra_config_module_map: dict[str, str] = {}
     # Exact module keys; unspecified components retain the default loader dispatch.
     component_loaders: ClassVar[dict[str, type[ComponentLoader]]] = {}
@@ -611,7 +613,7 @@ class ComposedPipelineBase(ABC):
 
         # reorder loading order to avoid OOM
         component_load_specs: ComponentLoadSpec = order_component_load_specs(
-            component_load_specs
+            component_load_specs, load_first=self._component_load_first
         )
         logger.info(
             "Memory-aware component load order: %s",

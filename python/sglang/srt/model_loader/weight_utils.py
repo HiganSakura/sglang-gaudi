@@ -63,6 +63,7 @@ from sglang.srt.utils import (
     find_local_repo_dir,
     is_cpu,
     is_hip,
+    is_hpu,
     log_info_on_rank0,
     print_warning_once,
 )
@@ -1126,6 +1127,21 @@ def _drop_file_cache_after_load(path: str) -> None:
             os.close(fd)
 
 
+def _normalize_weight_for_device(tensor: torch.Tensor) -> torch.Tensor:
+    """Adapt a loaded checkpoint tensor to the device's dtype support.
+
+    Gaudi cannot take an e8m0 tensor across the device boundary at all, so the
+    checkpoint's block scales are widened while they are still on the host
+    (see ``sglang.srt.platforms.hpu.cast_weight_for_hpu``). Every other
+    platform consumes the tensor unchanged.
+    """
+    if is_hpu():
+        from sglang.srt.platforms.hpu import cast_weight_for_hpu
+
+        return cast_weight_for_hpu(tensor)
+    return tensor
+
+
 def safetensors_weights_iterator(
     hf_weights_files: List[str],
     disable_mmap: bool = False,
@@ -1154,11 +1170,11 @@ def safetensors_weights_iterator(
             with open(st_file, "rb") as f:
                 result = safetensors.torch.load(f.read())
                 for name in sorted(result.keys()):
-                    yield name, result[name]
+                    yield name, _normalize_weight_for_device(result[name])
         else:
             with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
                 for name in f.keys():
-                    yield name, f.get_tensor(name)
+                    yield name, _normalize_weight_for_device(f.get_tensor(name))
         if drop_cache_after_load:
             _drop_file_cache_after_load(st_file)
 
@@ -1280,7 +1296,7 @@ def buffered_multi_thread_safetensors_weights_iterator(
                     pending.append((next_file, executor.submit(_load_file, next_file)))
 
                 for name in sorted(state_dict.keys()):
-                    yield name, state_dict[name]
+                    yield name, _normalize_weight_for_device(state_dict[name])
                 del state_dict
                 if drop_cache_after_load:
                     # DONTNEED reduces page-cache pressure after copying weights,

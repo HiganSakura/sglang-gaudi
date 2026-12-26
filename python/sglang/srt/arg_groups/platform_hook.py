@@ -177,13 +177,6 @@ def handle_cpu_backends(server_args: Any):
 def handle_hpu_backends(server_args: Any):
     cfg = resolving_view(server_args)
     if cfg.device == "hpu":
-        declare_resolution(
-            server_args,
-            "_handle_hpu_backends",
-            attention_backend="torch_native",
-        )
-        declare_resolution(
-            server_args,
-            "_handle_hpu_backends",
-            sampling_backend="pytorch",
-        )
+        from sglang.srt.hardware_backend.hpu.utils import set_default_server_args
+
+        set_default_server_args(server_args)

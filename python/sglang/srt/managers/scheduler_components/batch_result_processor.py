@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import time
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import (
@@ -42,6 +44,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
     get_observability,
+    get_parallel,
     mamba_track_grid,
     max_speculative_num_draft_tokens,
 )
@@ -80,6 +83,12 @@ if TYPE_CHECKING:
     from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
 
 logger = logging.getLogger(__name__)
+
+# Phase-5 step profiler: when enabled, the decode result path emits one line per
+# step so the host-side tail (device sync, D2H, per-request bookkeeping and the
+# output hand-off) can be attributed. Disabled by default, where the only added
+# cost is a boolean test per phase and no clock is read.
+_STEP_PROFILE_ENABLED = os.environ.get("SGLANG_HPU_STEP_PROFILE", "0") == "1"
 
 
 def _get_speculative_output_stride(result: GenerationBatchResult) -> int:
@@ -263,8 +272,7 @@ class SchedulerBatchResultProcessor:
         self.token_to_kv_pool_allocator.free_group_begin()
 
         if self.is_generation:
-            if result.copy_done is not None:
-                result.copy_done.synchronize()
+            result.wait_host_copy()
             auxiliary_output_starts = self.snapshot_auxiliary_output_starts(
                 batch, result
             )
@@ -441,8 +449,7 @@ class SchedulerBatchResultProcessor:
                 )
 
         else:  # embedding or reward model
-            if result.copy_done is not None:
-                result.copy_done.synchronize()
+            result.wait_host_copy()
 
             embeddings = self._convert_embeddings(result=result)
             phs = result.pooled_hidden_states
@@ -868,8 +875,7 @@ class SchedulerBatchResultProcessor:
         is_decode = batch.forward_mode.is_decode()
         if not (is_decode or batch.forward_mode.is_extend()):
             return
-        if result.copy_done is not None:
-            result.copy_done.synchronize()
+        result.wait_host_copy()
         next_token_ids = result.next_token_ids.tolist()
 
         if not is_decode:
@@ -911,8 +917,7 @@ class SchedulerBatchResultProcessor:
         batch: ScheduleBatch,
         result: GenerationBatchResult,
     ):
-        if result.copy_done is not None:
-            result.copy_done.synchronize()
+        result.wait_host_copy()
 
         self.output_streamer._stream_output_generation(
             batch.reqs, batch.return_logprob, is_idle_batch=True
@@ -923,8 +928,24 @@ class SchedulerBatchResultProcessor:
         batch: ScheduleBatch,
         result: GenerationBatchResult,
     ):
+        if _STEP_PROFILE_ENABLED:
+            # copy_done is None on the non-overlap path, so this phase is
+            # structurally zero there; the flag keeps that visible in the log
+            # line instead of reporting a measured 0.
+            _prof_copy_ran = False
+            _prof_copy_us = 0.0
+            _prof_copy_cpu_us = 0.0
         if result.copy_done is not None:
-            result.copy_done.synchronize()
+            if _STEP_PROFILE_ENABLED:
+                _prof_copy_start = time.perf_counter_ns()
+                _prof_copy_cpu_start = time.process_time_ns()
+            result.wait_host_copy()
+            if _STEP_PROFILE_ENABLED:
+                _prof_copy_ran = True
+                _prof_copy_us = (time.perf_counter_ns() - _prof_copy_start) / 1e3
+                _prof_copy_cpu_us = (
+                    time.process_time_ns() - _prof_copy_cpu_start
+                ) / 1e3
         auxiliary_output_starts = self.snapshot_auxiliary_output_starts(batch, result)
         auxiliary_output = result.auxiliary_host_output
         if result.routed_experts_output is not None:
@@ -941,12 +962,18 @@ class SchedulerBatchResultProcessor:
         )
         self.materialize_sampling_mask_output(batch.reqs, logits_output)
 
+        if _STEP_PROFILE_ENABLED:
+            _prof_d2h_start = time.perf_counter_ns()
+            _prof_d2h_cpu_start = time.process_time_ns()
         next_token_ids, next_token_logprobs = self._normalize_decode_outputs(
             batch=batch,
             result=result,
             logits_output=logits_output,
             next_token_ids=next_token_ids,
         )
+        if _STEP_PROFILE_ENABLED:
+            _prof_d2h_us = (time.perf_counter_ns() - _prof_d2h_start) / 1e3
+            _prof_d2h_cpu_us = (time.process_time_ns() - _prof_d2h_cpu_start) / 1e3
 
         batch_size = batch.batch_size()
         num_generated_tokens = result.get_num_generated_tokens(batch_size)
@@ -972,6 +999,9 @@ class SchedulerBatchResultProcessor:
         if batch.spec_algorithm.is_none() and logits_output is not None:
             newly_finished_beam_groups = self.beam_coordinator.commit_decode(batch)
 
+        if _STEP_PROFILE_ENABLED:
+            _prof_reqloop_start = time.perf_counter_ns()
+            _prof_reqloop_cpu_start = time.process_time_ns()
         for i, req in enumerate(batch.reqs):
             req: Req
 
@@ -1058,6 +1088,12 @@ class SchedulerBatchResultProcessor:
                     self._accept_grammar_tokens(req, next_token_id)
                 req.grammar.finished = req.finished()
 
+        if _STEP_PROFILE_ENABLED:
+            _prof_reqloop_us = (time.perf_counter_ns() - _prof_reqloop_start) / 1e3
+            _prof_reqloop_cpu_us = (
+                time.process_time_ns() - _prof_reqloop_cpu_start
+            ) / 1e3
+
         if auxiliary_output is not None:
             self.consume_auxiliary_output(
                 batch,
@@ -1065,8 +1101,40 @@ class SchedulerBatchResultProcessor:
                 auxiliary_output_starts,
             )
 
+        if _STEP_PROFILE_ENABLED:
+            _prof_stream_start = time.perf_counter_ns()
+            _prof_stream_cpu_start = time.process_time_ns()
         self.output_streamer.stream_output(batch.reqs, batch.return_logprob)
+        if _STEP_PROFILE_ENABLED:
+            _prof_stream_us = (time.perf_counter_ns() - _prof_stream_start) / 1e3
+            _prof_stream_cpu_us = (
+                time.process_time_ns() - _prof_stream_cpu_start
+            ) / 1e3
         self.token_to_kv_pool_allocator.free_group_end()
+
+        # Only the rank that owns the output stream logs, so a tensor-parallel
+        # run emits one line per step rather than one per rank.
+        if _STEP_PROFILE_ENABLED and get_parallel().attn_tp_rank == 0:
+            logger.info(
+                "STEP_PROFILE result iter=%s mode=decode bs=%d rid=%s "
+                "copy_sync_us=%.3f copy_sync_cpu_us=%.3f "
+                "d2h_us=%.3f d2h_cpu_us=%.3f "
+                "reqloop_us=%.3f reqloop_cpu_us=%.3f "
+                "stream_us=%.3f stream_cpu_us=%.3f measured=d2h,reqloop,stream_out "
+                "structurally_zero=%s",
+                batch.forward_iter,
+                batch_size,
+                batch.reqs[0].rid if batch.reqs else "-",
+                _prof_copy_us,
+                _prof_copy_cpu_us,
+                _prof_d2h_us,
+                _prof_d2h_cpu_us,
+                _prof_reqloop_us,
+                _prof_reqloop_cpu_us,
+                _prof_stream_us,
+                _prof_stream_cpu_us,
+                "none" if _prof_copy_ran else "copy_sync",
+            )
 
         self.metrics_reporter.forward_ct_decode = (
             self.metrics_reporter.forward_ct_decode + 1

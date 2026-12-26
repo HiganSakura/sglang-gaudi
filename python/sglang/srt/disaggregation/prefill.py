@@ -329,6 +329,8 @@ class PrefillBootstrapQueue:
             self.scheduler.server_args,
             self.is_mla_backend,
         )
+        if self.transfer_backend == TransferBackend.HPU_STATE:
+            kv_manager.scheduler = self.scheduler
         # Pass KV pool tensor refs to the manager for GPU gather (staging mode)
         if (
             envs.SGLANG_DISAGG_STAGING_BUFFER.get()
@@ -1529,6 +1531,9 @@ class SchedulerDisaggregationPrefillMixin:
             ):
                 continue
             send_state_indices = state_indices if segment_is_last else None
+            if get_disagg().disaggregation_transfer_backend == TransferBackend.HPU_STATE.value:
+                req.disagg_kv_sender.req_pool_idx = req.kv.req_pool_idx
+                req.disagg_kv_sender.length = len(req.origin_input_ids)
             req.disagg_kv_sender.send(
                 page_indices,
                 send_state_indices,

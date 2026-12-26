@@ -265,6 +265,11 @@ class LRUFileEvictor:
             self._pending_writes.clear()
             self._total_bytes = 0
 
+    def entry_count(self) -> int:
+        """How many page files the backend is tracking: the disk tier's page count for the status page."""
+        with self._lock:
+            return len(self._lru)
+
     def _fs_stats(self) -> Optional[tuple]:
         """(total, available) bytes for the filesystem; None if unavailable."""
         try:

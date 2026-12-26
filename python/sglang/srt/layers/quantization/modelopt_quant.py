@@ -106,8 +106,17 @@ try:
     from flashinfer import reorder_rows_for_gated_act_gemm, shuffle_matrix_sf_a
 
     enable_flashinfer_fp4_gemm = True
-except ImportError:
+except Exception as exc:
+    # flashinfer is a CUDA library and is present on non-CUDA hosts, where
+    # importing it raises "AssertionError: Torch not compiled with CUDA enabled"
+    # from a device query at module scope rather than ImportError. Catching only
+    # ImportError let that abort model config loading on Gaudi, where this FP4
+    # GEMM path is never taken.
+    logging.getLogger(__name__).debug(
+        "flashinfer fp4 gemm unavailable (%s); disabled", exc
+    )
     enable_flashinfer_fp4_gemm = False
+    flashinfer_fp4_gemm = None
     reorder_rows_for_gated_act_gemm = None
     shuffle_matrix_a = None
     shuffle_matrix_sf_a = None

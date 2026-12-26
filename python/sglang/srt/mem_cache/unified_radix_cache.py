@@ -89,7 +89,12 @@ from sglang.srt.observability.metrics_collector import (
     StorageMetrics,
     StorageMetricsCollector,
 )
-from sglang.srt.runtime_context import get_memory, get_model, get_observability
+from sglang.srt.runtime_context import (
+    get_memory,
+    get_model,
+    get_observability,
+    requests_pin_mamba_states,
+)
 from sglang.srt.session.streaming_session import StreamingSession
 from sglang.srt.utils.common import ceil_align
 
@@ -270,7 +275,6 @@ class UnifiedRadixCache(BasePrefixCache):
         self._storage_attachment: Optional[StorageAttachment] = None
         self.linker: Optional[UnifiedCacheLinkerWrapper] = None
         self.prefetch_stop_policy = "best_effort"
-        self.prefetch_threshold = 256
         self.prefetch_timeout_base = 1.0
         self.prefetch_timeout_per_page = 0.25
         self.hicache_storage_pass_prefix_keys = False
@@ -288,7 +292,6 @@ class UnifiedRadixCache(BasePrefixCache):
             "attempts": 0,
             "issued": 0,
             "issued_assumed_stored": 0,
-            "declined_too_short": 0,
             "declined_rate_limited": 0,
             "declined_anchor_lost": 0,
             "declined_device_covered": 0,
@@ -432,25 +435,18 @@ class UnifiedRadixCache(BasePrefixCache):
         # Parse storage config once, share with assembler and tree
         storage_backend = get_memory().hicache_storage_backend
         storage_extra_config = None
-        storage_prefetch_threshold = 256
         prefetch_timeout_base = 1.0
         prefetch_timeout_per_ki_token = 0.25
         hicache_storage_pass_prefix_keys = False
         if storage_backend is not None:
             (
                 storage_extra_config,
-                storage_prefetch_threshold,
                 prefetch_timeout_base,
                 prefetch_timeout_per_ki_token,
                 hicache_storage_pass_prefix_keys,
             ) = HybridCacheController.parse_storage_backend_extra_config(
                 get_memory().hicache_storage_backend_extra_config
             )
-        storage_prefetch_threshold = (
-            self._storage_attachment.resolve_prefetch_threshold(
-                storage_prefetch_threshold
-            )
-        )
 
         attach_hybrid_pool_to_unified_cache(
             self,
@@ -459,7 +455,6 @@ class UnifiedRadixCache(BasePrefixCache):
             load_cache_event=self.load_cache_event,
             storage_backend=storage_backend,
             storage_extra_config=storage_extra_config,
-            storage_prefetch_threshold=storage_prefetch_threshold,
         )
         # Tag HiCache enablement on the TreeCore.
         if self.cache_controller is not None:
@@ -522,7 +517,6 @@ class UnifiedRadixCache(BasePrefixCache):
         if storage_backend is not None:
             self._storage_attachment.apply_runtime_config(
                 storage_backend=storage_backend,
-                prefetch_threshold=storage_prefetch_threshold,
                 prefetch_timeout_base=prefetch_timeout_base,
                 prefetch_timeout_per_ki_token=prefetch_timeout_per_ki_token,
                 hicache_storage_pass_prefix_keys=hicache_storage_pass_prefix_keys,
@@ -1250,6 +1244,7 @@ class UnifiedRadixCache(BasePrefixCache):
             skip_lock_components=(
                 (ComponentType.MAMBA,)
                 if envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.get()
+                or not requests_pin_mamba_states()
                 else ()
             ),
         )
@@ -1942,7 +1937,7 @@ class UnifiedRadixCache(BasePrefixCache):
             is_bigram=self.tree_core.is_eagle,
             cache_salt=cache_salt,
         ).page_aligned(self.page_size)
-        if len(prefetch_key) < self.prefetch_threshold:
+        if not len(prefetch_key):
             return 0
 
         operation = PrefetchOperation(
@@ -2027,12 +2022,7 @@ class UnifiedRadixCache(BasePrefixCache):
         stats = self._prefetch_outcome_stats
         if prefetch_length > 0:
             stats["attempts"] += 1
-        if prefetch_length < self.prefetch_threshold:
-            if prefetch_length > 0:
-                stats["declined_too_short"] += 1
-            # No lookup was issued, so no retry is armed: polling here would
-            # spend the re-issue budget the admission-time device-hit-loss
-            # re-query needs once the device match evicts while queued.
+        if not prefetch_length:
             return
         if not buffer_mode and self.cache_controller.prefetch_rate_limited():
             stats["declined_rate_limited"] += 1
@@ -2454,11 +2444,15 @@ class UnifiedRadixCache(BasePrefixCache):
             self.prefetch_loaded_storage_start_by_reqid.pop(request, None)
             logger.warning(
                 "HiCache hybrid prefetch discarded req=%s completed=%d requested=%d "
-                "kv_beliefs_kept_pages=%d",
+                "kv_beliefs_kept_pages=%d pools=%s",
                 request.rid,
                 completed_tokens,
                 expected_tokens,
                 keep_pages,
+                [
+                    (str(t.name), None if t.keys is None else len(t.keys), hit_pages.get(t.name, 0), str(t.hit_policy))
+                    for t in pool_transfers
+                ],
             )
             return False
         return True
@@ -2880,7 +2874,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     hit_tokens,
                     available_size - (available_size % self.page_size),
                 )
-                if alloc_len >= self.prefetch_threshold:
+                if alloc_len > 0:
                     host_indices = cc.mem_pool_host.alloc(alloc_len)
             if host_indices is None:
                 if buffer_mode:
@@ -2963,11 +2957,7 @@ class UnifiedRadixCache(BasePrefixCache):
                         self._finish_storage_prefetch(
                             request,
                             fulfilled_tokens=0,
-                            reason=(
-                                "below_threshold"
-                                if hit_tokens < self.prefetch_threshold
-                                else None
-                            ),
+                            reason=None,
                         )
                     # The published (rank-agreed) hit count is the L3 verdict;
                     # without this, store misses never reach l3_miss_tokens.
@@ -2975,11 +2965,11 @@ class UnifiedRadixCache(BasePrefixCache):
                     self.storage_prefetch_retries.poll_miss(request.rid)
                     self.revoke_pending_prefetch(request)
                     continue
-                if hit_tokens < self.prefetch_threshold:
-                    # Below-threshold hits are not worth the transfer.
+                if hit_tokens <= 0:
+                    # Nothing in storage for this prefix, so there is nothing to transfer.
                     self._account_prefetch_outcome(operation, revoked=True)
                     self._finish_storage_prefetch(
-                        request, fulfilled_tokens=0, reason="below_threshold"
+                        request, fulfilled_tokens=0, reason="empty"
                     )
                     self.storage_prefetch_retries.poll_miss(request.rid)
                     self.revoke_pending_prefetch(request)

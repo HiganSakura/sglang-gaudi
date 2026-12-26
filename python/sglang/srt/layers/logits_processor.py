@@ -213,6 +213,9 @@ class LogitsProcessorOutput:
     # The logits of the next tokens.       shape: [#seq, vocab_size]
     # Can be None for certain prefill-only requests (e.g., multi-item scoring) that don't need next token generation
     next_token_logits: Optional[torch.Tensor]
+    # Greedy ids the model already selected (Gaudi DSV4.1's step head); the sampler returns them as they are, and
+    # ``next_token_logits`` is then None.
+    greedy_token_ids: Optional[torch.Tensor] = None
     # Used by speculative decoding (EAGLE)
     # The last hidden layers
     hidden_states: Optional[torch.Tensor] = None
@@ -938,9 +941,37 @@ class LogitsProcessor(nn.Module):
                 "dp_logits_scatter_returned", logits_shape=tuple(logits.shape)
             )
 
-        logits = self._copy_logits_to_buffer(
-            logits, logits_metadata, use_buffer=use_logits_buffer
-        )
+        # No shared logits buffer on this backend.  ``_copy_logits_to_buffer``
+        # wrote it in place into a destination reused across steps, and the lazy
+        # frontend - the only frontend this tree runs - promotes such a
+        # destination to a graph input it never binds a value for:
+        #
+        #   MODULE:PT_LAZY Error, ValidateSyncInputTensors tensor_data is empty.
+        #   irValue:id_1169070_logits_processor/hpu__input ... Has Value: 0
+        #
+        # which is what stopped every lazy boot once the forward completed
+        # (``dsv4/STEP_LATENCY_NOTES.md`` 6.46-6.53).  The buffer exists to give a
+        # *captured* graph stable memory to write into, and this tree does not
+        # take that path, so the branch that chose it is deleted rather than
+        # conditioned - there is no second behaviour to select.
+        if logits.shape[-1] > self.vocab_size:
+            logits = logits[:, : self.vocab_size]
+        # No dtype conversion here, and the reason is a backtrace rather than a
+        # preference.  ``logits.float()`` is a ``.to()``, and on this backend a
+        # same-device ``_to_copy`` reaches ``copy_hpu_lazy_D2D``:
+        #
+        #   #2 hpu_wrap::copy_(at::Tensor&, at::Tensor const&, bool)
+        #   #3 at::_ops::copy_::call
+        #   #4 at::native::_to_copy
+        #
+        # and that copy is enqueued while a lazy HCCL collective is in flight
+        # (``c10d::ProcessGroupLazyHCCL::WorkLazy::wait`` ->
+        # ``HbLazyTensor::StepMarker`` -> ``AccThread::ExecuteAllCleanupTasks``),
+        # so it is deferred and later run with a destination whose ``Data`` has no
+        # storage - which is the launch ``ValidateSyncInputTensors`` rejects
+        # (``dsv4/STEP_LATENCY_NOTES.md`` 6.62-6.65).  The sampler's greedy path is
+        # ``torch.argmax(logits, -1)``, which does not need f32, so the conversion is
+        # dropped rather than moved.
 
         if self.final_logit_softcapping:
             if not (_is_npu or _is_cpu):
@@ -982,13 +1013,18 @@ class LogitsProcessor(nn.Module):
                         out_dtype=torch.float32,
                     )
                 else:
-                    logits = torch.matmul(
-                        hidden_states.to(torch.float32),
-                        lm_head.weight.to(torch.float32).T,
-                    )
+                    # No same-device casts here: on this backend
+                    # ``hidden_states.to(torch.float32)`` is a ``_to_copy`` that
+                    # reaches ``copy_hpu_lazy_D2D``, and a copy enqueued while a
+                    # lazy collective is in flight is deferred onto the
+                    # accumulation pool and later run with a destination whose
+                    # ``Data`` has no storage - the launch
+                    # ``ValidateSyncInputTensors`` rejects
+                    # (``dsv4/STEP_LATENCY_NOTES.md`` 6.62-6.65).
+                    logits = torch.matmul(hidden_states, lm_head.weight.T)
             elif use_intel_amx_backend(lm_head):
                 logits = torch.ops.sgl_kernel.weight_packed_linear(
-                    hidden_states.to(lm_head.weight.dtype),
+                    hidden_states,
                     lm_head.weight,
                     None,  # bias
                     True,  # is_vnni
@@ -999,16 +1035,16 @@ class LogitsProcessor(nn.Module):
                     hidden_states.bfloat16(), lm_head.weight.T.bfloat16()
                 )
             else:
-                logits = torch.matmul(
-                    hidden_states.to(lm_head.weight.dtype), lm_head.weight.T
-                )
+                # Same reason as above: ``.to()`` on a matching dtype is a no-op
+                # and on a differing one is a deferred device-to-device copy.
+                logits = torch.matmul(hidden_states, lm_head.weight.T)
         else:
             # GGUF models
             # TODO: use weight_packed_linear for GGUF models
             if self.use_fp32_lm_head:
                 with torch.cuda.amp.autocast(enabled=False):
                     logits = lm_head.quant_method.apply(
-                        lm_head, hidden_states.to(torch.float32), embedding_bias
+                        lm_head, hidden_states, embedding_bias
                     )
             else:
                 logits = lm_head.quant_method.apply(
@@ -1045,8 +1081,24 @@ class LogitsProcessor(nn.Module):
         return hidden_states, hidden_states
 
     def _gather_attn_tp_logits(self, logits: torch.Tensor) -> torch.Tensor:
+        """Gather vocab-parallel logits across the attention-TP group.
+
+        Both allocations are ``zeros`` rather than ``empty`` on purpose.  The
+        gathered tensor is the *destination* of a collective, and the lazy
+        frontend registers a collective destination as an in-place op output and
+        attaches ``hpu::control_edge_`` to it
+        (``habana_kernels/lazy_kernels.h:389-410`` for the list-output form,
+        ``updateDstDependencies`` for the node).  ``ValidateSyncInputTensors`` then
+        rejects the launch if that tensor has no storage
+        (``hpu_lazy_tensors.cpp:857``) - and in this frontend ``torch.empty``
+        leaves storage to be materialised later, so an ``empty`` destination is
+        the input-with-no-storage the failure names, in the ``logits_processor``
+        scope that the failure also names (``dsv4/STEP_LATENCY_NOTES.md``
+        6.59).  ``zeros`` writes to the tensor, which gives it storage before the
+        collective sees it.
+        """
         if self.vocab_size % self.attn_tp_size == 0:
-            global_logits = torch.empty(
+            global_logits = torch.zeros(
                 (
                     self.attn_tp_size,
                     logits.shape[0],
@@ -1060,7 +1112,7 @@ class LogitsProcessor(nn.Module):
                 logits.shape[0], self.vocab_size
             )
         else:
-            global_logits = torch.empty(
+            global_logits = torch.zeros(
                 (self.vocab_size, logits.shape[0]),
                 device=logits.device,
                 dtype=logits.dtype,
@@ -1134,28 +1186,6 @@ class LogitsProcessor(nn.Module):
                 dtype=global_logits.dtype,
             )
             dp_scatter(logits, global_logits, logits_metadata)
-        return logits
-
-    def _copy_logits_to_buffer(
-        self,
-        logits: torch.Tensor,
-        logits_metadata: LogitsMetadata,
-        use_buffer: bool = True,
-    ) -> torch.Tensor:
-        logits_buffer = logits_metadata.next_token_logits_buffer if use_buffer else None
-        if logits.shape[-1] > self.vocab_size:
-            logits = logits[:, : self.vocab_size]
-        logits_width = logits.shape[-1]
-        # The shared logits buffer is keyed by vocab width and rows; skip it
-        # when this batch has a different logits shape than the graph buffer.
-        if logits_buffer is not None and tuple(logits_buffer.shape) == tuple(
-            logits.shape
-        ):
-            assert logits_buffer.dtype == torch.float
-            logits_buffer.copy_(logits)
-            logits = logits_buffer
-        else:
-            logits = logits.float()
         return logits
 
     def _get_dllm_logits(

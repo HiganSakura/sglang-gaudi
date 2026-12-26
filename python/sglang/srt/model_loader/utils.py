@@ -16,7 +16,7 @@ from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
 from sglang.srt.configs.model_config import ModelConfig, ModelImpl
 from sglang.srt.layers import deep_gemm_wrapper
-from sglang.srt.utils import get_device_sm
+from sglang.srt.utils import get_device_sm, is_hpu
 
 logger = logging.getLogger(__name__)
 
@@ -299,9 +299,15 @@ def should_async_load(weight: torch.Tensor) -> bool:
     and improve throughput. For device tensors, threading often adds overhead
     (e.g., GIL contention) without benefit, so we do it synchronously.
 
+    Gaudi is always synchronous: the Habana lazy backend builds one graph per
+    op, its compiler is not safe to enter from several host threads at once,
+    and concurrent H2D copies into lazy tensors corrupt the process heap.
+
     RunAI-streamed tensors are zero-copy views into a reused CPU buffer. They
     must be consumed synchronously before the streamer fills its next batch.
     """
+    if is_hpu():
+        return False
     if getattr(weight, "_sglang_runai_streamer_tensor", False):
         return False
 

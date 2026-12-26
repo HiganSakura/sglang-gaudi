@@ -12,7 +12,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_spec,
 )
-from sglang.srt.utils import is_cuda, is_hip, is_npu
+from sglang.srt.utils import is_cuda, is_hip, is_hpu, is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -67,6 +67,7 @@ def decide_needs_confidence_relay() -> bool:
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_npu = is_npu()
+_is_hpu = is_hpu()
 
 # Token-buf consume tracking: init to -1, assert non-negative on gather,
 # write -1 back. Catches "gather without intermediate stash" bugs. CI enables
@@ -297,6 +298,10 @@ class FutureMap:
         else:
             self.new_seq_lens_cpu_pinned = None
             self.fwd_prepare_d2h_stream = None
+        # Host mirror of the lengths a publish knew exactly on the host (a prefill's, a step that drafted nothing:
+        # every row advances one token), and which rows hold one: resolve reads them without waiting for the forward.
+        self.new_seq_lens_host = torch.zeros((self.req_pool_size,), dtype=torch.int64)
+        self.new_seq_lens_host_known = torch.zeros((self.req_pool_size,), dtype=torch.bool)
         self.need_topk = False
         self.need_hidden_states = False
         self.topk_p_buf = None
@@ -534,6 +539,13 @@ class FutureMap:
                 self.publish_ready.wait()
         batch.seq_lens = self.new_seq_lens_buf[fi]
 
+        rows = batch.req_pool_indices_cpu
+        if self.needs_cpu_seq_lens and rows is not None and bool(self.new_seq_lens_host_known[rows].all()):
+            # Every row's length was published exactly on the host: no device read (it would wait for the forward).
+            batch.seq_lens_cpu = self.new_seq_lens_host[rows]
+            batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+            return
+
         if not self.needs_cpu_seq_lens:
             # GPU gather above is kept (SB.seq_lens must advance each verify);
             # skip the .cpu() D2H. Downstream takes the GPU-only path.
@@ -573,16 +585,29 @@ class FutureMap:
         future_indices: torch.Tensor,
         new_seq_lens: torch.Tensor,
         confidence: Optional[torch.Tensor] = None,
+        *,
+        future_indices_cpu: Optional[torch.Tensor] = None,
+        new_seq_lens_cpu: Optional[torch.Tensor] = None,
     ) -> None:
+        """``new_seq_lens_cpu``: the same lengths on the host, when the publisher knows them exactly (rows by
+        ``future_indices_cpu``); without them the rows' host values are unknown and resolve reads the device."""
         indices = future_indices
         if indices.shape[0] == 0:
             return  # DP idle
         self.new_seq_lens_buf[indices] = new_seq_lens.to(self.new_seq_lens_buf.dtype)
+        if future_indices_cpu is None:
+            self.new_seq_lens_host_known.zero_()
+        elif new_seq_lens_cpu is None:
+            self.new_seq_lens_host_known[future_indices_cpu] = False
+        else:
+            self.new_seq_lens_host[future_indices_cpu] = new_seq_lens_cpu.to(torch.int64)
+            self.new_seq_lens_host_known[future_indices_cpu] = True
         publish_confidence = self.needs_confidence_relay and confidence is not None
         if publish_confidence:
             self.confidence_relay.scatter(indices, confidence)
-        # Only spec_v2 needs the event; it gates the seq_lens D2H on the private stream.
-        if self.spec_algo.is_some():
+        # Only spec_v2 needs the event; it gates the seq_lens D2H on the private stream (CUDA only: elsewhere resolve
+        # reads the device directly, and a Gaudi event record flushes the eager pipeline, ~1 ms a step).
+        if self.spec_algo.is_some() and self.fwd_prepare_d2h_stream is not None:
             if self.publish_ready is None:
                 self.publish_ready = torch.get_device_module(self.device).Event()
             self.publish_ready.record()
@@ -605,13 +630,38 @@ class FutureMap:
             return
         self._maybe_init_forward_bufs(payload)
         self._maybe_init_dsa_topk_indices_buf(payload)
-        self.output_tokens_buf[indices] = payload.bonus_tokens.to(
-            self.output_tokens_buf.dtype
-        )
+        # Device as well as dtype.  ``.to(dtype)`` alone leaves the tensor where
+        # it is, and these payloads arrive from the sampler, which returns its
+        # token ids on the host (``model_runner.sample`` ends in
+        # ``next_token_ids.cpu()``).  Assigning a host tensor into a device
+        # buffer raises "Expected all tensors to be on the HPU device, but found
+        # values on cpu".
+        bonus = payload.bonus_tokens
+        if bonus.device.type == "cpu" and _is_hpu:
+            # Staged through a pinned buffer: a pageable host tensor's copy to the device blocks the host for
+            # the whole transfer each step (SERVING_PERFORMANCE.md 471).
+            ring = self.__dict__.get("_hpu_bonus_staging")
+            if ring is None or ring[0].shape != bonus.shape or ring[0].dtype != bonus.dtype:
+                # A ring: two launches may be in flight, and the device may not have read the previous one yet.
+                ring = self.__dict__["_hpu_bonus_staging"] = [
+                    torch.empty(bonus.shape, dtype=bonus.dtype, pin_memory=True) for _ in range(4)
+                ]
+            staging = ring.pop(0)
+            ring.append(staging)
+            staging.copy_(bonus)
+            bonus = staging.to(self.output_tokens_buf.device, non_blocking=True)
+        bonus = bonus.to(self.output_tokens_buf.device, self.output_tokens_buf.dtype)
+        if _is_hpu and isinstance(indices, torch.Tensor) and indices.ndim == 1:
+            # An eager index_put_ costs ~4x an index_copy_ on Gaudi (SERVING_PERFORMANCE.md 404); the slots are unique.
+            self.output_tokens_buf.index_copy_(0, indices.to(torch.int64), bonus)
+        else:
+            self.output_tokens_buf[indices] = bonus
         if self.need_topk:
-            self.topk_p_buf[indices] = payload.topk_p.to(self.topk_p_buf.dtype)
+            self.topk_p_buf[indices] = payload.topk_p.to(
+                self.topk_p_buf.device, self.topk_p_buf.dtype
+            )
             self.topk_index_buf[indices] = payload.topk_index.to(
-                self.topk_index_buf.dtype
+                self.topk_index_buf.device, self.topk_index_buf.dtype
             )
         if self.need_hidden_states:
             self.hidden_states_buf[indices] = payload.hidden_states.to(

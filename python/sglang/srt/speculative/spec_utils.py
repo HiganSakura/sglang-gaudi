@@ -59,6 +59,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_hip,
+    is_hpu,
     is_musa,
     is_npu,
     is_xpu,
@@ -74,6 +75,7 @@ _is_npu = is_npu()
 _is_musa = is_musa()
 _is_xpu = is_xpu()
 _is_cpu = is_cpu()
+_is_hpu = is_hpu()
 
 if TYPE_CHECKING:
     from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
@@ -365,7 +367,8 @@ def _select_top_k_tokens_first(
     return input_ids, hidden_states, topk_p, tree_info
 
 
-@torch.compile(dynamic=True, disable=_is_npu or _is_xpu)
+# Gaudi: no JIT on the hot path (eager HPU, like NPU/XPU).
+@torch.compile(dynamic=True, disable=_is_npu or _is_xpu or _is_hpu)
 def _select_top_k_tokens_later(
     i: int,
     topk_p: torch.Tensor,
@@ -378,6 +381,14 @@ def _select_top_k_tokens_later(
 
     expand_scores = scores.unsqueeze(2) * topk_p.view(-1, topk, topk)
     # (b, topk, 1) * (b, topk, topk) -> (b, topk, topk)
+
+    if topk == 1:
+        # A chain: the one candidate is the next input, its hidden state stays (no selection).
+        topk_cs_p = expand_scores.flatten(start_dim=1)
+        topk_index = topk_index.view(-1, 1)
+        parents = torch.full((topk_index.shape[0], 1), i, dtype=torch.long, device=topk_index.device)
+        tree_info = (expand_scores, topk_index, parents)
+        return topk_index.flatten(), hidden_states, topk_cs_p, tree_info
 
     topk_cs_p, topk_cs_index = fast_topk(
         expand_scores.flatten(start_dim=1), topk, dim=-1
@@ -938,6 +949,12 @@ def commit_mamba_states_after_verify(
     """
     model_runner = target_worker.model_runner
     if mambaish_config(model_runner.model_config) is None:
+        return
+    from sglang.srt.hardware_backend.hpu import spec_state
+
+    if spec_state.program_commit is not None and not batch.forward_mode.is_idle():
+        # A Gaudi verify program that keeps its own per-step state commits it all, without reading the card.
+        spec_state.program_commit(batch, accept_lens)
         return
 
     # ReplaySSM spec-verify path (Part B of #28511): the accepted drafts already

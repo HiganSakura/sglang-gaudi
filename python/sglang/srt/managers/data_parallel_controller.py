@@ -19,6 +19,7 @@ import multiprocessing as mp
 import signal
 import threading
 import time
+from typing import Sequence
 from collections.abc import Callable
 from enum import Enum, auto
 
@@ -91,6 +92,14 @@ class LoadBalanceMethod(Enum):
     FOLLOW_BOOTSTRAP_ROOM = auto()
     TOTAL_REQUESTS = auto()
     TOTAL_TOKENS = auto()
+    #: DP-X: the replica whose expert cache is working best, read from the status each card publishes
+    #: (host_tier.write_status).  A card whose hot set matches the traffic it is being sent has a higher true-expert
+    #: rate, so sending it more of that traffic costs fewer page-ins (EXPERT_RESIDENCY_PLAN.md 4, 7).
+    EXPERT_AWARE = auto()
+    #: DP-X: the replica that served a request with the same prefix most recently, so its radix tree and its expert
+    #: pages are the ones that will be reused.  The dispatcher sees every request's tokens, so this needs nothing from
+    #: the schedulers - which is why it is the cheap policy to prefer (EXPERT_RESIDENCY_PLAN.md 7).
+    PREFIX_AFFINITY = auto()
 
     @classmethod
     def from_str(cls, method: str):
@@ -99,6 +108,118 @@ class LoadBalanceMethod(Enum):
             return cls[method]
         except KeyError as exc:
             raise ValueError(f"Invalid load balance method: {method}") from exc
+
+
+def choose_expert_aware(
+    *,
+    true_rate: Sequence[float | None],
+    total_tokens: Sequence[int],
+    total_requests: Sequence[int],
+) -> int:
+    """Which replica to send the next request to, from the cards' published expert true-expert rates.
+
+    ``true_rate[i]`` is ``None`` where a card has not published (or its file is stale), which is *not* the same as a
+    rate of zero: a card that has never been reported on must still be reachable, or it can never warm its cache and
+    the dispatcher starves it forever.  The order is therefore:
+
+    1. a card that has never been tried (unpublished and no requests) - to give it a cache to report at all;
+    2. the highest published true-expert rate;
+    3. the least work, tokens then requests, so a tie never thrashes between equal replicas;
+    4. the lower rank, so the choice is deterministic.
+    """
+    if not true_rate:
+        raise ValueError("no replicas to choose from")
+    n = min(len(true_rate), len(total_tokens), len(total_requests))
+    if n == 0:
+        raise ValueError("no replicas to choose from")
+
+    def key(index: int):
+        rate = true_rate[index]
+        if rate is None and total_requests[index] == 0:
+            tier = 0  # never tried: give it a request so it can publish something
+        elif rate is not None:
+            tier = 1
+        else:
+            tier = 2  # unpublished and already carrying work
+        return (tier, -(rate or 0.0), total_tokens[index], total_requests[index], index)
+
+    return min(range(n), key=key)
+
+
+class PrefixAffinityTable:
+    """Which replica last served a prefix: the dispatcher's own memory, bounded and in arrival order.
+
+    The key is the first ``prefix_tokens`` of the request, because that is the part the radix tree matches first and
+    the part that decides whether a replica can skip prefill.  A request shorter than the prefix has no key: it cannot
+    be matched, and pretending otherwise would send two unrelated short requests to one replica.
+
+    Bounded by ``capacity`` with insertion-order eviction (the oldest entry goes first), which is enough for affinity:
+    the policy is a hint, and a stale hint costs one miss, not correctness.  A dict rather than an LRU list because
+    re-recording a key must move it, and ``dict``'s move-to-end is one assignment.
+    """
+
+    def __init__(self, *, capacity: int = 4096, prefix_tokens: int = 64) -> None:
+        if capacity <= 0 or prefix_tokens <= 0:
+            raise ValueError("the table needs a positive capacity and prefix length")
+        self.capacity = int(capacity)
+        self.prefix_tokens = int(prefix_tokens)
+        self._rank: dict[tuple[int, ...], int] = {}
+
+    def key(self, input_ids) -> tuple[int, ...] | None:
+        """The affinity key for a request, or None when it is shorter than the prefix."""
+        if input_ids is None:
+            return None
+        try:
+            tokens = input_ids.tolist() if hasattr(input_ids, "tolist") else list(input_ids)
+        except TypeError:
+            return None
+        if len(tokens) < self.prefix_tokens:
+            return None
+        return tuple(int(token) for token in tokens[: self.prefix_tokens])
+
+    def lookup(self, key) -> int | None:
+        return self._rank.get(key)
+
+    def record(self, key, rank: int) -> None:
+        if key is None:
+            return
+        self._rank.pop(key, None)  # re-record moves the key to the end of the insertion order
+        self._rank[key] = int(rank)
+        while len(self._rank) > self.capacity:
+            self._rank.pop(next(iter(self._rank)))
+
+    def __len__(self) -> int:
+        return len(self._rank)
+
+
+def expert_true_rates(status_dir: str | None, dp_size: int) -> list[float | None]:
+    """Each replica's last published true-expert rate, ``None`` where a card has not reported (or is stale).
+
+    The cards publish their status for the page (``host_tier.write_status``); the dispatcher reads the same files
+    rather than a second mechanism.  ``None`` rather than 0.0, because the two mean different things to the choice: an
+    unreported card is unknown and must not be confused with one that is paging badly.
+    """
+    rates: list[float | None] = [None] * dp_size
+    if not status_dir:
+        return rates
+    from sglang.srt.hardware_backend.hpu.dsv4.host_tier import read_status_dir
+
+    cards, _errors = read_status_dir(status_dir)
+    for card in cards:
+        rank = int(card.get("card", -1))
+        if 0 <= rank < dp_size:
+            rates[rank] = float(card.get("experts", {}).get("true_rate", 0.0))
+    return rates
+
+
+def affinity_table_from_env() -> "PrefixAffinityTable":
+    """The affinity table the dispatcher uses, sized by its two flags (both validated here, before dispatch)."""
+    from sglang.srt.environ import envs
+
+    return PrefixAffinityTable(
+        capacity=envs.SGLANG_HPU_DSV41_AFFINITY_CAPACITY.get(),
+        prefix_tokens=envs.SGLANG_HPU_DSV41_AFFINITY_PREFIX_TOKENS.get(),
+    )
 
 
 class DPBudget:
@@ -119,7 +240,30 @@ class DPBudget:
             )
             self.total_tokens[load.dp_rank] = load.num_total_tokens
 
-    def dispatch(self, method: LoadBalanceMethod, estimated_tokens: int = 0):
+    def charge(self, rank: int, estimated_tokens: int = 0) -> None:
+        """Add one request to a rank's load, for a policy that has already chosen the rank itself."""
+        self.total_requests[int(rank)] += 1
+        self.total_tokens[int(rank)] += estimated_tokens
+
+    def dispatch(
+        self,
+        method: LoadBalanceMethod,
+        estimated_tokens: int = 0,
+        expert_true_rate: Sequence[float] | None = None,
+    ):
+        if method == LoadBalanceMethod.EXPERT_AWARE:
+            if expert_true_rate is None:
+                # No card has published: degrade to least tokens rather than fail the request.
+                method = LoadBalanceMethod.TOTAL_TOKENS
+            else:
+                target_rank = choose_expert_aware(
+                    true_rate=list(expert_true_rate),
+                    total_tokens=self.total_tokens,
+                    total_requests=self.total_requests,
+                )
+                self.total_requests[target_rank] += 1
+                self.total_tokens[target_rank] += estimated_tokens
+                return target_rank
         if method == LoadBalanceMethod.TOTAL_REQUESTS:
             target_rank = self.total_requests.index(min(self.total_requests))
         elif method == LoadBalanceMethod.TOTAL_TOKENS:
@@ -163,16 +307,22 @@ class DataParallelController:
 
         # Dispatch method
         self.round_robin_counter = 0
+        # The prefix-affinity policy's memory: bounded, dispatcher-side, and never consulted unless that policy is
+        # selected (nothing else reads it, so the other methods have no state to keep coherent).
+        self.prefix_affinity = affinity_table_from_env()
         dispatch_lookup = {
             LoadBalanceMethod.ROUND_ROBIN: self.round_robin_scheduler,
             LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM: self.follow_bootstrap_room_scheduler,
             LoadBalanceMethod.TOTAL_REQUESTS: self.total_requests_scheduler,
             LoadBalanceMethod.TOTAL_TOKENS: self.total_tokens_scheduler,
+            LoadBalanceMethod.EXPERT_AWARE: self.expert_aware_scheduler,
+            LoadBalanceMethod.PREFIX_AFFINITY: self.prefix_affinity_scheduler,
         }
         self.dispatching = dispatch_lookup[self.load_balance_method]
         self.refresh_load_budget_on_dispatch = self.load_balance_method in (
             LoadBalanceMethod.TOTAL_REQUESTS,
             LoadBalanceMethod.TOTAL_TOKENS,
+            LoadBalanceMethod.EXPERT_AWARE,
         )
 
         self.launch_dp_size: int = get_parallel().dp_size
@@ -779,6 +929,36 @@ class DataParallelController:
         if self.maybe_external_dp_rank_routing(req):
             return
         target_worker = self.dp_budget.dispatch(LoadBalanceMethod.TOTAL_REQUESTS)
+        sock_send(self.workers[target_worker], req)
+
+    def prefix_affinity_scheduler(self, req: Req):
+        if self.maybe_external_dp_rank_routing(req):
+            return
+        estimated_tokens = len(req.input_ids)
+        key = self.prefix_affinity.key(req.input_ids)
+        target_worker = self.prefix_affinity.lookup(key)
+        if target_worker is None:
+            # Unknown prefix: least tokens, then remember who took it so the next matching request follows it here.
+            target_worker = self.dp_budget.dispatch(
+                LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=estimated_tokens
+            )
+            self.prefix_affinity.record(key, target_worker)
+        else:
+            self.dp_budget.charge(target_worker, estimated_tokens)
+        sock_send(self.workers[target_worker], req)
+
+    def expert_aware_scheduler(self, req: Req):
+        if self.maybe_external_dp_rank_routing(req):
+            return
+        from sglang.srt.environ import envs
+
+        estimated_tokens = len(req.input_ids)
+        rates = expert_true_rates(envs.SGLANG_HPU_DSV41_STATUS_DIR.get(), get_parallel().dp_size)
+        target_worker = self.dp_budget.dispatch(
+            LoadBalanceMethod.EXPERT_AWARE,
+            estimated_tokens=estimated_tokens,
+            expert_true_rate=rates,
+        )
         sock_send(self.workers[target_worker], req)
 
     def total_tokens_scheduler(self, req: Req):

@@ -33,6 +33,7 @@ _BUILTIN_PLATFORM_QUALNAMES = {
     "mps": "sglang.multimodal_gen.runtime.platforms.mps.MpsPlatform",
     "npu": "sglang.multimodal_gen.runtime.platforms.npu.NPUPlatformBase",
     "musa": "sglang.multimodal_gen.runtime.platforms.musa.MusaPlatform",
+    "hpu": "sglang.multimodal_gen.runtime.platforms.hpu.HpuPlatform",
 }
 BUILTIN_PLATFORM_NAMES = frozenset(_BUILTIN_PLATFORM_QUALNAMES)
 
@@ -148,6 +149,20 @@ def npu_platform_plugin() -> str | None:
     return _BUILTIN_PLATFORM_QUALNAMES["npu"] if is_npu else None
 
 
+def hpu_platform_plugin() -> str | None:
+    from importlib.util import find_spec
+
+    if find_spec("habana_frameworks") is None:
+        return None
+    # The bridge must be imported before torch.hpu exists; SRT's probe does it once per process.
+    from sglang.srt.platforms.hpu import hpu_is_available
+
+    is_hpu = hpu_is_available()
+    if is_hpu:
+        logger.debug("Intel Gaudi (HPU) is available")
+    return _BUILTIN_PLATFORM_QUALNAMES["hpu"] if is_hpu else None
+
+
 def musa_platform_plugin() -> str | None:
     is_musa = False
 
@@ -193,6 +208,7 @@ builtin_platform_plugins = {
     "cuda": cuda_platform_plugin,
     "npu": npu_platform_plugin,
     "musa": musa_platform_plugin,
+    "hpu": hpu_platform_plugin,
     "cpu": cpu_platform_plugin,
 }
 

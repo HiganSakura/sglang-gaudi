@@ -109,16 +109,18 @@ def _allocate_decode_buffers(
             (max_bs * seq_len_fill_value + max_num_token) * num_tokens_per_req,
             dtype=torch.bool,
         )
-        # (max_num_token, vocab) fp32 is large (>10GB at 16k tokens); callers
-        # whose dummy runs never touch logits (run_lm_head=False autotune) opt out.
-        next_token_logits_buffer = (
-            torch.zeros(
-                (max_num_token, vocab_size),
-                dtype=torch.float,
-            )
-            if allocate_logits_buffer
-            else None
-        )
+        # No persistent logits buffer.  It was a (max_num_token, vocab) fp32
+        # tensor - over 10 GB at 16k tokens - that the logits processor wrote
+        # into in place, so it was a *reused destination*, and the lazy frontend
+        # must promote those to graph inputs.  The copy that used it is gone
+        # (``layers/logits_processor.py``), and the bridge's own source says what
+        # the promotion costs: ``habana_d2d_memcpy_other`` takes its destination
+        # as a second input and attaches a ``control_edge_`` to it
+        # (``habana_kernels/lazy_kernels.cpp:92-99``), which is the three-node
+        # graph that stopped every lazy boot
+        # (``dsv4/STEP_LATENCY_NOTES.md`` 6.55).  ``allocate_logits_buffer`` is
+        # kept in the signature because callers pass it; nothing allocates here.
+        next_token_logits_buffer = None
         mamba_track_indices = (
             torch.zeros((max_bs,), dtype=torch.int64) if enable_mamba_track else None
         )

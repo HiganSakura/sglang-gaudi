@@ -57,6 +57,7 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
+from sglang.srt.hardware_backend.hpu.dsv4 import router as hpu_dsv4_router
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.amx_utils import PackWeightMethod
@@ -179,6 +180,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_cuda,
     _is_gfx95_supported,
     _is_hip,
+    _is_hpu,
     _is_musa,
     _is_npu,
     _is_xpu,
@@ -1248,6 +1250,7 @@ class DeepseekV2MoE(nn.Module):
             else None
         )
         defer_shared = not self.experts.moe_runner_config.inplace
+        routing_scaled = False
         # PoC (SGLANG_DP_SHARED_EXPERT_LOCAL): shared expert is computed on the LOCAL
         # hidden in the decoder layer (before the dp gather) and added after the
         # reduce_scatterv. When set, never compute/add it here (on the global buffer).
@@ -1271,13 +1274,27 @@ class DeepseekV2MoE(nn.Module):
                     pre_quant_input=pre_quant_input,
                 )
             # router_logits: (num_tokens, n_experts)
-            router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
+            from sglang.srt.hardware_backend.hpu.dsv4.capture import section as _sec_router
+
+            if _is_hpu and hpu_dsv4_router.serves(self, hidden_states):
+                # 1Cat's native gate + fused top-6; the weights carry the routed scale.
+                topk_output = hpu_dsv4_router.route(
+                    self, hidden_states, input_ids_global
+                )
+                routing_scaled = True
+            else:
+                with _sec_router("sec_router"):
+                    router_logits = self.gate(
+                        hidden_states, gemm_output_zero_allocator
+                    )
             topk_kwargs = (
                 {"input_ids": input_ids_global}
                 if getattr(self, "is_hash", False)
                 else {}
             )
-            if self.gate.e_score_correction_bias_vl is not None:
+            if routing_scaled:
+                pass
+            elif self.gate.e_score_correction_bias_vl is not None:
                 topk_output = vision_topk(
                     self,
                     router_logits,
@@ -1345,7 +1362,7 @@ class DeepseekV2MoE(nn.Module):
             and not _is_xpu
             and not _use_aiter
             or isinstance(self.experts.quant_method, KTEPWrapperMethod)
-        ):
+        ) and not routing_scaled:
             # fused in biased_grouped_topk so we can skip here
             final_hidden_states *= self.routed_scaling_factor
 

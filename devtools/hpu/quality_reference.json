@@ -1,0 +1,32 @@
+{
+  "capital-of-france": {
+    "logprob": -1.722,
+    "prefix": "The capital of France is",
+    "target": " Paris"
+  },
+  "capital-of-japan": {
+    "logprob": -1.046,
+    "prefix": "The capital of Japan is",
+    "target": " Tokyo"
+  },
+  "first-president": {
+    "logprob": -0.124,
+    "prefix": "The first president of the United States was",
+    "target": " George"
+  },
+  "largest-planet": {
+    "logprob": -0.417,
+    "prefix": "The largest planet in the solar system is",
+    "target": " Jupiter"
+  },
+  "sky-colour": {
+    "logprob": -1.569,
+    "prefix": "On a clear day the sky is",
+    "target": " blue"
+  },
+  "two-plus-two": {
+    "logprob": -1.507,
+    "prefix": "Two plus two equals",
+    "target": " four"
+  }
+}

@@ -40,6 +40,10 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
     is_video_pipeline = True
     pipeline_config_cls = MiniMaxH3PipelineConfig
     sampling_params_cls = MiniMaxH3SamplingParams
+    # The DiT loads first: quantized at load (--quantization fp8) its BF16 weights reach the device before they
+    # shrink, so beside an already-resident text encoder one Gaudi2 card would need both at full size (it holds the
+    # FP8 DiT and the encoder). The encoder's checkpoint is larger on disk, so size order alone loads it first.
+    _component_load_first = ("transformer",)
     _required_config_modules = [
         "processor",
         "text_encoder",

@@ -10,6 +10,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_hip,
+    is_hpu,
     is_musa,
     is_npu,
     is_xpu,
@@ -19,6 +20,7 @@ from sglang.srt.utils import (
 _is_cpu = is_cpu()
 _is_cuda = is_cuda()
 _is_hip = is_hip()
+_is_hpu = is_hpu()
 _is_npu = is_npu()
 _is_musa = is_musa()
 _is_xpu = is_xpu()
@@ -30,8 +32,11 @@ if _is_cpu:
 def _get_oot_speculative_cache_locs_fn() -> Callable[..., torch.Tensor] | None:
     from sglang.srt.platforms import current_platform
 
-    if not current_platform.is_out_of_tree():
-        return None
+    # Consulted for in-tree platforms as well, not only OOT ones: the method
+    # defaults to None on SRTPlatform, so a platform that provides no
+    # implementation is unaffected, while HPU can supply the allocation the
+    # cuda/hip/musa/xpu branch below never reaches for it
+    # (STEP_LATENCY_NOTES.md 6.227-6.229).
     return current_platform.get_speculative_cache_locs_fn()
 
 
@@ -481,6 +486,11 @@ def assign_extend_cache_locs_uniform_func(
             draft_token_num,
         )
         return out_cache_loc
+
+    if _is_hpu:
+        # Every request reads draft_token_num slots from its start: one gather, no host read of the total.
+        columns = start_offset.to(torch.long)[:, None] + torch.arange(draft_token_num, device=device)
+        return req_to_token[req_pool_indices.to(torch.long)[:, None], columns].flatten().to(torch.int64)
 
     # NPU / CPU platforms: fall back to the end_offset-tensor path.
     return assign_extend_cache_locs_func(

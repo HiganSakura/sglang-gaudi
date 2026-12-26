@@ -29,7 +29,9 @@ class GeGluMlp(nn.Module):
 
     def forward(self, x):
         x = self.norm(x)
-        x = self.act(self.w0(x)).mul_(self.w1(x))
+        # Out of place, as every update of a layer output here: Gaudi eager computes in-place updates of conv
+        # outputs wrongly (devtools/hpu/minimax_h3_audio_vae_check.py).
+        x = self.act(self.w0(x)) * self.w1(x)
         x = self.w2(x)
         return x
 
@@ -132,8 +134,8 @@ class AttnProjection(nn.Module):
         # self.mlp = FeedForward(out_dim, out_dim)
 
     def forward(self, x):
-        x = self.proj(self.norm3(x)).add_(self.attn(self.norm1(x)))
-        return self.mlp(self.norm2(x)).add_(x)
+        x = self.proj(self.norm3(x)) + self.attn(self.norm1(x))
+        return self.mlp(self.norm2(x)) + x
 
 
 def WNConv1d(*args, **kwargs):

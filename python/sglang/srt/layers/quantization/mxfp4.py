@@ -370,6 +370,16 @@ class Mxfp4Config(QuantizationConfig):
         return []
 
 
+def _plane_experts(layer: torch.nn.Module) -> int:
+    """The expert count this layer's planes are allocated with: the checkpoint's, or DP-X's per-layer pool width."""
+    experts = int(layer.num_local_experts)
+    from sglang.srt.hardware_backend.hpu.dsv4.host_tier import dpx_plane_experts
+
+    # The layer's own prefix, so a draft's stage keeps the checkpoint allocation while the target's layers get the pool width.
+    dpx = dpx_plane_experts(experts, prefix=getattr(layer, "layer_name", ""))
+    return experts if dpx is None else int(dpx)
+
+
 class Mxfp4MoEMethod(FusedMoEMethodBase):
     def __init__(
         self,
@@ -438,6 +448,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         **extra_weight_attrs,
     ):
         self.num_experts = num_experts
+        # Under DP-X the expert planes are the card's slot pool, not the checkpoint's 384 a layer: the routing emits
+        # slot ids and the operator indexes this plane with them (SERVING_PERFORMANCE.md 520).  The count comes from
+        # the artifact because create_weights runs before the model exists; a single-replica serve gets its own count
+        # back unchanged, so nothing about the checkpoint path moves.
+        plane_experts = _plane_experts(layer)
         weight_dtype = torch.uint8
         scale_dtype = torch.uint8
         self.with_bias = with_bias
@@ -542,7 +557,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         # Fused gate_up_proj (column parallel)
         w13_weight = torch.nn.Parameter(
             torch.zeros(
-                layer.num_local_experts,
+                plane_experts,
                 2 * intermediate_size_per_partition_after_pad,
                 hidden_size // 2,
                 dtype=weight_dtype,
@@ -555,7 +570,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         w13_weight_scale = torch.nn.Parameter(
             torch.full(
                 (
-                    layer.num_local_experts,
+                    plane_experts,
                     2 * intermediate_size_per_partition_after_pad,
                     hidden_size // mxfp4_block,
                 ),
@@ -572,7 +587,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         if create_bias:
             w13_weight_bias = torch.nn.Parameter(
                 torch.zeros(
-                    layer.num_local_experts,
+                    plane_experts,
                     2 * intermediate_size_per_partition_after_pad,
                     dtype=torch.bfloat16,
                 ),
@@ -584,7 +599,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         # down_proj (row parallel)
         w2_weight = torch.nn.Parameter(
             torch.zeros(
-                layer.num_local_experts,
+                plane_experts,
                 hidden_size,
                 intermediate_size_per_partition_after_pad // 2,
                 dtype=weight_dtype,
@@ -597,7 +612,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         w2_weight_scale = torch.nn.Parameter(
             torch.full(
                 (
-                    layer.num_local_experts,
+                    plane_experts,
                     hidden_size,
                     intermediate_size_per_partition_after_pad // mxfp4_block,
                 ),
@@ -612,7 +627,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
         if create_bias:
             w2_weight_bias = torch.nn.Parameter(
-                torch.zeros(layer.num_local_experts, hidden_size, dtype=torch.bfloat16),
+                torch.zeros(plane_experts, hidden_size, dtype=torch.bfloat16),
                 requires_grad=False,
             )
             layer.register_parameter("w2_weight_bias", w2_weight_bias)

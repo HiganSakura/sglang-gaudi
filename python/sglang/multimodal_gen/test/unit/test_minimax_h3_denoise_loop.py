@@ -7,6 +7,8 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from sglang.multimodal_gen.runtime.utils.request_cancel import RequestCancelled
+
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
     MINIMAX_H3_ADALN_MODALITY_NUM,
 )
@@ -306,6 +308,38 @@ def test_cube_metadata_is_updated_per_step():
     )
 
     assert seen == [(0, 0), (1, 1)]
+
+
+def test_denoise_loop_reports_the_estimate_and_stops_when_asked():
+    branch = _branch("t2va")
+    estimates = []
+
+    def run(stop_at):
+        return minimax_h3_denoise_loop(
+            model=SimpleNamespace(prepare_adaln_plans=lambda _: None),
+            model_forward=lambda _m, _k, _s: (
+                torch.ones(int(branch.update_mask.sum()), 96),
+                torch.zeros(branch.audio_pos.numel(), 32),
+            ),
+            positive=branch,
+            initial_video_rows=torch.zeros(branch.img_pos.numel(), 96),
+            initial_audio_rows=torch.zeros(branch.audio_pos.numel(), 32),
+            keyframe_cond_rows=None,
+            sigmas_video=[1.0, 0.5, 0.0],
+            sigmas_audio=[1.0, 0.5, 0.0],
+            device=torch.device("cpu"),
+            on_video_estimate=lambda step, rows: estimates.append((step, float(rows.mean()))),
+            stop_requested=lambda step: step == stop_at,
+        )
+
+    run(stop_at=-1)
+    # x0 = x_t + sigma_t * v with v = 1: 0 + 1 * 1 at step 0.
+    assert estimates[0] == (0, 1.0)
+    assert [s for s, _ in estimates] == [0, 1]
+    estimates.clear()
+    with pytest.raises(RequestCancelled):
+        run(stop_at=1)
+    assert [s for s, _ in estimates] == [0]
 
 
 def test_native_dit_forward_publishes_cube_metadata_in_forward_context():

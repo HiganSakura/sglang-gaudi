@@ -28,7 +28,12 @@ from sglang.srt.mem_cache.pool_host.mha import (
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang.srt.runtime_context import get_memory, get_parallel, get_serving
+from sglang.srt.runtime_context import (
+    get_memory,
+    get_parallel,
+    get_schedule,
+    get_serving,
+)
 
 if TYPE_CHECKING:
     import torch
@@ -401,7 +406,6 @@ def build_kv_only_stack(
     storage_backend: Optional[str],
     use_mla: bool,
     override_kv_cache_dim: Optional[int] = None,
-    prefetch_threshold: int = 256,
     model_name: Optional[str] = None,
     storage_backend_extra_config: Optional[dict] = None,
     enable_storage_metrics: bool = False,
@@ -427,7 +431,6 @@ def build_kv_only_stack(
         write_policy=get_memory().hicache_write_policy,
         io_backend=get_memory().hicache_io_backend,
         storage_backend=storage_backend,
-        prefetch_threshold=prefetch_threshold,
         model_name=model_name,
         storage_backend_extra_config=storage_backend_extra_config,
         transfer_layer_id_max=transfer_layer_id_max,
@@ -450,7 +453,6 @@ def build_hybrid_swa_stack(
     host_full_evict_fn: Optional[Callable[[int], Any]] = None,
     host_swa_evict_fn: Optional[Callable[[int], Any]] = None,
     device_swa_evict_fn: Optional[Callable[[int], Any]] = None,
-    prefetch_threshold: int = 256,
     model_name: Optional[str] = None,
     storage_backend_extra_config: Optional[dict] = None,
     enable_storage_metrics: bool = False,
@@ -511,7 +513,6 @@ def build_hybrid_swa_stack(
         write_policy=get_memory().hicache_write_policy,
         io_backend=get_memory().hicache_io_backend,
         storage_backend=storage_backend,
-        prefetch_threshold=prefetch_threshold,
         model_name=model_name,
         storage_backend_extra_config=storage_backend_extra_config,
         transfer_layer_id_max=transfer_layer_id_max,
@@ -819,7 +820,6 @@ def build_deepseek_v4_hicache_stack(
     host_swa_evict_fn: Optional[Callable[[int], Any]] = None,
     device_swa_evict_fn: Optional[Callable[[int], Any]] = None,
     host_c128_evict_fn: Optional[Callable[[int], Any]] = None,
-    prefetch_threshold: int = 256,
     model_name: Optional[str] = None,
     storage_backend_extra_config: Optional[dict] = None,
     enable_storage_metrics: bool = False,
@@ -1105,7 +1105,6 @@ def build_deepseek_v4_hicache_stack(
         write_policy=get_memory().hicache_write_policy,
         io_backend=get_memory().hicache_io_backend,
         storage_backend=storage_backend,
-        prefetch_threshold=prefetch_threshold,
         model_name=model_name,
         storage_backend_extra_config=storage_backend_extra_config,
         transfer_layer_id_max=transfer_layer_id_max,
@@ -1127,11 +1126,12 @@ def build_hybrid_mamba_stack(
     use_mla: bool,
     host_mamba_evict_fn: Optional[Callable[[int], Any]] = None,
     device_mamba_evict_fn: Optional[Callable[[int], Any]] = None,
-    prefetch_threshold: int = 256,
     model_name: Optional[str] = None,
     storage_backend_extra_config: Optional[dict] = None,
     enable_storage_metrics: bool = False,
+    host_pools: Optional[tuple[Any, Any]] = None,
 ) -> tuple[HostPoolGroup, HybridCacheController]:
+    """``host_pools`` (KV, mamba) replaces the stock host pools, e.g. a platform's own."""
     transfer_layer_id_max = (
         max(full_layer_mapping.keys() | mamba_layer_mapping.keys()) + 1
     )
@@ -1142,18 +1142,19 @@ def build_hybrid_mamba_stack(
         pool.full_kv_pool if isinstance(pool, HybridLinearKVPool) else pool
         for pool in params.mtp_draft_device_pools
     )
-    kv_host_size, mamba_host_size = None, 0
-    if get_memory().hicache_size > 0:
-        kv_host_size, mamba_host_size = _split_hicache_size(
-            get_memory().hicache_size, (kv_pool, mamba_pool)
+    if host_pools is None:
+        kv_host_size, mamba_host_size = None, 0
+        if get_memory().hicache_size > 0:
+            kv_host_size, mamba_host_size = _split_hicache_size(
+                get_memory().hicache_size, (kv_pool, mamba_pool)
+            )
+        kv_host_pool = build_kv_host_pool(
+            kv_pool=kv_pool,
+            page_size=params.page_size,
+            use_mla=use_mla,
+            host_size=kv_host_size,
+            mtp_draft_device_pools=mtp_draft_device_pools,
         )
-    kv_host_pool = build_kv_host_pool(
-        kv_pool=kv_pool,
-        page_size=params.page_size,
-        use_mla=use_mla,
-        host_size=kv_host_size,
-        mtp_draft_device_pools=mtp_draft_device_pools,
-    )
     if mtp_draft_device_pools:
         full_layer_mapping = _with_mtp_layer_mapping(
             full_layer_mapping,
@@ -1161,22 +1162,25 @@ def build_hybrid_mamba_stack(
             target_device_layer_num=kv_pool.layer_num,
             draft_layer_num=len(mtp_draft_device_pools),
         )
-    # MambaPoolHost only supports page_first_direct; the global layout may be
-    # page_first_kv_split (e.g. MLA + KDA hybrid on NPU). The Mamba/KDA state
-    # pool has no separate K/V buffers, so kv_split does not apply; override
-    # to page_first_direct.
-    mamba_layout = (
-        "page_first_direct"
-        if get_memory().hicache_mem_layout == "page_first_kv_split"
-        else get_memory().hicache_mem_layout
-    )
-    mamba_host_pool = MambaPoolHost(
-        mamba_pool,
-        get_memory().hicache_ratio,
-        mamba_host_size,
-        allocator_type=_get_allocator_type(),
-        layout=mamba_layout,
-    )
+    if host_pools is None:
+        # MambaPoolHost only supports page_first_direct; the global layout may be
+        # page_first_kv_split (e.g. MLA + KDA hybrid on NPU). The Mamba/KDA state
+        # pool has no separate K/V buffers, so kv_split does not apply; override
+        # to page_first_direct.
+        mamba_layout = (
+            "page_first_direct"
+            if get_memory().hicache_mem_layout == "page_first_kv_split"
+            else get_memory().hicache_mem_layout
+        )
+        mamba_host_pool = MambaPoolHost(
+            mamba_pool,
+            get_memory().hicache_ratio,
+            mamba_host_size,
+            allocator_type=_get_allocator_type(),
+            layout=mamba_layout,
+        )
+    else:
+        kv_host_pool, mamba_host_pool = host_pools
     entries = [
         build_pool_entry(
             name=PoolName.KV,
@@ -1212,7 +1216,6 @@ def build_hybrid_mamba_stack(
         write_policy=get_memory().hicache_write_policy,
         io_backend=get_memory().hicache_io_backend,
         storage_backend=storage_backend,
-        prefetch_threshold=prefetch_threshold,
         model_name=model_name,
         storage_backend_extra_config=storage_backend_extra_config,
         transfer_layer_id_max=transfer_layer_id_max,
@@ -1242,7 +1245,6 @@ def build_hybrid_mamba_swa_stack(
     device_swa_evict_fn: Optional[Callable[[int], Any]] = None,
     host_mamba_evict_fn: Optional[Callable[[int], Any]] = None,
     device_mamba_evict_fn: Optional[Callable[[int], Any]] = None,
-    prefetch_threshold: int = 256,
     model_name: Optional[str] = None,
     storage_backend_extra_config: Optional[dict] = None,
     enable_storage_metrics: bool = False,
@@ -1335,7 +1337,6 @@ def build_hybrid_mamba_swa_stack(
         write_policy=get_memory().hicache_write_policy,
         io_backend=get_memory().hicache_io_backend,
         storage_backend=storage_backend,
-        prefetch_threshold=prefetch_threshold,
         model_name=model_name,
         storage_backend_extra_config=storage_backend_extra_config,
         transfer_layer_id_max=transfer_layer_id_max,
@@ -1356,7 +1357,6 @@ def build_anchor_sidecar_stack(
     use_mla: bool,
     override_kv_cache_dim: Optional[int] = None,
     sidecar_host_pool_factory: Callable[[Any], Any],
-    prefetch_threshold: int = 256,
     model_name: Optional[str] = None,
     storage_backend_extra_config: Optional[dict] = None,
     enable_storage_metrics: bool = False,
@@ -1413,7 +1413,6 @@ def build_anchor_sidecar_stack(
         write_policy=get_memory().hicache_write_policy,
         io_backend=get_memory().hicache_io_backend,
         storage_backend=storage_backend,
-        prefetch_threshold=prefetch_threshold,
         model_name=model_name,
         storage_backend_extra_config=storage_backend_extra_config,
         transfer_layer_id_max=transfer_layer_id_max,
@@ -1654,7 +1653,6 @@ class StackStrategy:
         load_cache_event,
         storage_backend: Optional[str] = None,
         storage_backend_extra_config: Optional[dict] = None,
-        prefetch_threshold: int = 256,
         model_name: Optional[str] = None,
         enable_storage_metrics: bool = False,
     ) -> StackBuildResult:
@@ -1698,7 +1696,6 @@ class _DeepSeekV4Strategy(StackStrategy):
         load_cache_event,
         storage_backend=None,
         storage_backend_extra_config=None,
-        prefetch_threshold=256,
         model_name=None,
         enable_storage_metrics=False,
     ):
@@ -1717,7 +1714,6 @@ class _DeepSeekV4Strategy(StackStrategy):
                 if ComponentType.C128 in cache.components
                 else None
             ),
-            prefetch_threshold=prefetch_threshold,
             model_name=model_name,
             storage_backend_extra_config=storage_backend_extra_config,
             enable_storage_metrics=enable_storage_metrics,
@@ -1801,7 +1797,6 @@ class _MambaStrategy(StackStrategy):
         load_cache_event,
         storage_backend=None,
         storage_backend_extra_config=None,
-        prefetch_threshold=256,
         model_name=None,
         enable_storage_metrics=False,
     ):
@@ -1822,10 +1817,10 @@ class _MambaStrategy(StackStrategy):
             use_mla=kvcache.use_mla,
             host_mamba_evict_fn=lambda n: cache.evict_host(n, ComponentType.MAMBA),
             device_mamba_evict_fn=lambda n: _evict_mamba_for_device_alloc(cache, n),
-            prefetch_threshold=prefetch_threshold,
             model_name=model_name,
             storage_backend_extra_config=storage_backend_extra_config,
             enable_storage_metrics=enable_storage_metrics,
+            host_pools=self._host_pools(kvcache=kvcache, params=params),
         )
         return StackBuildResult(
             host_pool_group=host_pool_group,
@@ -1836,6 +1831,31 @@ class _MambaStrategy(StackStrategy):
             },
             register_req_to_token_counter=True,
             pools_desc="KV + MAMBA",
+        )
+
+    def _host_pools(self, *, kvcache, params) -> Optional[tuple[Any, Any]]:
+        """(KV, mamba) host pools in place of the stock ones; None keeps the stock pools."""
+        return None
+
+
+class _GaudiMambaStrategy(_MambaStrategy):
+    """A GDN hybrid on Gaudi: host pools moved by torch row copies (``hardware_backend/hpu/kv_tier.py``)."""
+
+    def matches(self, kvcache, components):
+        from sglang.srt.utils import is_hpu
+
+        return is_hpu() and super().matches(kvcache, components)
+
+    def _host_pools(self, *, kvcache, params):
+        from sglang.srt.hardware_backend.hpu.kv_tier import (
+            build_gaudi_hybrid_host_pools,
+        )
+
+        return build_gaudi_hybrid_host_pools(
+            kv_pool=kvcache.full_kv_pool,
+            mamba_pool=params.req_to_token_pool.mamba_pool,
+            budget_gb=get_memory().hicache_size,
+            tokens_per_state=get_schedule().chunked_prefill_size,
         )
 
 
@@ -1874,7 +1894,6 @@ class _SwaStrategy(StackStrategy):
         load_cache_event,
         storage_backend=None,
         storage_backend_extra_config=None,
-        prefetch_threshold=256,
         model_name=None,
         enable_storage_metrics=False,
     ):
@@ -1891,7 +1910,6 @@ class _SwaStrategy(StackStrategy):
             host_full_evict_fn=lambda n: cache.evict_host(n, ComponentType.FULL),
             host_swa_evict_fn=lambda n: cache.evict_host(n, ComponentType.SWA),
             device_swa_evict_fn=lambda n: _evict_swa_for_device_alloc(cache, n),
-            prefetch_threshold=prefetch_threshold,
             model_name=model_name,
             storage_backend_extra_config=storage_backend_extra_config,
             enable_storage_metrics=enable_storage_metrics,
@@ -1931,7 +1949,6 @@ class _MambaSwaStrategy(StackStrategy):
         attn_tp_group=None,
         storage_backend=None,
         storage_backend_extra_config=None,
-        prefetch_threshold=256,
         model_name=None,
         enable_storage_metrics=False,
     ):
@@ -1958,7 +1975,6 @@ class _MambaSwaStrategy(StackStrategy):
             device_swa_evict_fn=lambda n: _evict_swa_for_device_alloc(cache, n),
             host_mamba_evict_fn=lambda n: cache.evict_host(n, ComponentType.MAMBA),
             device_mamba_evict_fn=lambda n: _evict_mamba_for_device_alloc(cache, n),
-            prefetch_threshold=prefetch_threshold,
             model_name=model_name,
             storage_backend_extra_config=storage_backend_extra_config,
             enable_storage_metrics=enable_storage_metrics,
@@ -2003,7 +2019,6 @@ class _DsaStrategy(StackStrategy):
         load_cache_event,
         storage_backend=None,
         storage_backend_extra_config=None,
-        prefetch_threshold=256,
         model_name=None,
         enable_storage_metrics=False,
     ):
@@ -2027,7 +2042,6 @@ class _DsaStrategy(StackStrategy):
                 get_memory().hicache_mem_layout,
                 allocator_type=_get_allocator_type(),
             ),
-            prefetch_threshold=prefetch_threshold,
             model_name=model_name,
             storage_backend_extra_config=storage_backend_extra_config,
             enable_storage_metrics=enable_storage_metrics,
@@ -2066,7 +2080,6 @@ class _MiniMaxSparseStrategy(StackStrategy):
         load_cache_event,
         storage_backend=None,
         storage_backend_extra_config=None,
-        prefetch_threshold=256,
         model_name=None,
         enable_storage_metrics=False,
     ):
@@ -2075,7 +2088,6 @@ class _MiniMaxSparseStrategy(StackStrategy):
             sparse_pool=kvcache,
             load_cache_event=load_cache_event,
             storage_backend=storage_backend,
-            prefetch_threshold=prefetch_threshold,
             model_name=model_name,
             storage_backend_extra_config=storage_backend_extra_config,
             enable_storage_metrics=enable_storage_metrics,
@@ -2134,7 +2146,6 @@ class _PlainKvStrategy(StackStrategy):
         load_cache_event,
         storage_backend=None,
         storage_backend_extra_config=None,
-        prefetch_threshold=256,
         model_name=None,
         enable_storage_metrics=False,
     ):
@@ -2150,7 +2161,6 @@ class _PlainKvStrategy(StackStrategy):
             load_cache_event=load_cache_event,
             storage_backend=storage_backend,
             use_mla=use_mla,
-            prefetch_threshold=prefetch_threshold,
             model_name=model_name,
             storage_backend_extra_config=storage_backend_extra_config,
             enable_storage_metrics=enable_storage_metrics,
@@ -2166,8 +2176,46 @@ class _PlainKvStrategy(StackStrategy):
 
 
 # Resolved first-to-last; _PlainKvStrategy is the catch-all fallback.
+class _GaudiDeepSeekV4Strategy(StackStrategy):
+    """A DeepSeek-V4.1 pool whose attention state lives on Gaudi (``hardware_backend/hpu/dsv4/host_tier.py``)."""
+
+    def matches(self, kvcache, components):
+        return getattr(kvcache, "hpu_dsv41_state", None) is not None and components == {
+            ComponentType.FULL,
+            ComponentType.SWA,
+        }
+
+    def build(
+        self,
+        *,
+        cache,
+        kvcache,
+        params,
+        server_args,
+        load_cache_event,
+        storage_backend=None,
+        storage_backend_extra_config=None,
+        model_name=None,
+        enable_storage_metrics=False,
+    ):
+        from sglang.srt.hardware_backend.hpu.dsv4.host_tier import build_gaudi_dsv4_hicache_stack
+
+        return build_gaudi_dsv4_hicache_stack(
+            cache=cache,
+            kvcache=kvcache,
+            params=params,
+            load_cache_event=load_cache_event,
+            storage_backend=storage_backend,
+            model_name=model_name,
+            storage_backend_extra_config=storage_backend_extra_config,
+            enable_storage_metrics=enable_storage_metrics,
+        )
+
+
 _STRATEGIES: list[StackStrategy] = [
+    _GaudiDeepSeekV4Strategy(),
     _DeepSeekV4Strategy(),
+    _GaudiMambaStrategy(),
     _MambaStrategy(),
     _SwaStrategy(),
     _MambaSwaStrategy(),
@@ -2231,7 +2279,6 @@ def attach_hybrid_pool_to_unified_cache(
     load_cache_event,
     storage_backend: Optional[str] = None,
     storage_extra_config: Optional[dict] = None,
-    storage_prefetch_threshold: int = 256,
 ) -> None:
     """Attach HostPoolGroup + HybridCacheController to UnifiedRadixCache."""
     try:
@@ -2246,7 +2293,6 @@ def attach_hybrid_pool_to_unified_cache(
             load_cache_event=load_cache_event,
             storage_backend=storage_backend,
             storage_backend_extra_config=storage_extra_config,
-            prefetch_threshold=storage_prefetch_threshold,
             model_name=get_serving().served_model_name,
             enable_storage_metrics=cache._enable_metrics_flag,
         )
@@ -2262,7 +2308,6 @@ def build_minimax_sparse_hicache_stack(
     sparse_pool: Any,
     load_cache_event,
     storage_backend: Optional[str],
-    prefetch_threshold: int = 256,
     model_name: Optional[str] = None,
     storage_backend_extra_config: Optional[dict] = None,
     enable_storage_metrics: bool = False,
@@ -2339,7 +2384,6 @@ def build_minimax_sparse_hicache_stack(
         write_policy=get_memory().hicache_write_policy,
         io_backend=get_memory().hicache_io_backend,
         storage_backend=storage_backend,
-        prefetch_threshold=prefetch_threshold,
         model_name=model_name,
         storage_backend_extra_config=storage_backend_extra_config,
         pp_group=params.pp_cache_group,

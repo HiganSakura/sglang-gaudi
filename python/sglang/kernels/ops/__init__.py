@@ -23,6 +23,7 @@ _GROUPS = (
     "embeddings",
     "gemm",
     "grammar",
+    "hpu",
     "kvcache",
     "layernorm",
     "mamba",

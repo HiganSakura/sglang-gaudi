@@ -568,6 +568,7 @@ class TransferBackend(Enum):
     NIXL = "nixl"
     ASCEND = "ascend"
     FAKE = "fake"
+    HPU_STATE = "hpu_state"
 
 
 class KVClassType(Enum):
@@ -677,6 +678,20 @@ def get_kv_class(
             KVClassType.MANAGER: FakeKVManager,
             KVClassType.SENDER: FakeKVSender,
             KVClassType.RECEIVER: FakeKVReceiver,
+        }
+    elif transfer_backend == TransferBackend.HPU_STATE:
+        from sglang.srt.disaggregation.hpu_state import (
+            HpuStateBootstrapServer,
+            HpuStateKVManager,
+            HpuStateKVReceiver,
+            HpuStateKVSender,
+        )
+
+        class_mapping = {
+            KVClassType.MANAGER: HpuStateKVManager,
+            KVClassType.SENDER: HpuStateKVSender,
+            KVClassType.RECEIVER: HpuStateKVReceiver,
+            KVClassType.BOOTSTRAP_SERVER: HpuStateBootstrapServer,
         }
     else:
         raise ValueError(f"Unsupported transfer backend: {transfer_backend}")

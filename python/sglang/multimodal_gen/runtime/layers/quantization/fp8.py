@@ -95,8 +95,23 @@ class Fp8Config(SRTFp8Config, QuantizationConfig):
                 fused_mapping=self.packed_modules_mapping,
             ):
                 return UnquantizedLinearMethod()
+            if current_platform.is_hpu():
+                return _hpu_linear_method(self)
             return Fp8LinearMethod(self)
         return None
+
+
+def _hpu_linear_method(config: Fp8Config) -> LinearMethodBase:
+    """Gaudi quantizes BF16 checkpoints online (per-channel weights, per-token activations)."""
+    from sglang.multimodal_gen.runtime.layers.quantization.hpu_fp8 import (
+        HPUOnlineFp8LinearMethod,
+    )
+
+    if config.is_checkpoint_fp8_serialized or config.weight_block_size is not None:
+        raise NotImplementedError(
+            "FP8 on Gaudi quantizes BF16 checkpoints online; serialized or block-quantized FP8 is not supported"
+        )
+    return HPUOnlineFp8LinearMethod()
 
 
 class Fp8LinearMethod(LinearMethodBase):

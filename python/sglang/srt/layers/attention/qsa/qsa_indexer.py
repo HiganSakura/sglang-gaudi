@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Tuple
+from typing import Callable, Tuple
 
 import torch
 
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
+    expand_packed_qsa_block_indices,
     expand_qsa_block_indices,
     qsa_fast_topk,
 )
@@ -19,6 +20,11 @@ from sglang.srt.layers.attention.qsa.metadata import (
 from sglang.srt.layers.attention.qsa.mqa import qsa_mqa_decode, qsa_mqa_prefill
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
+from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
+from sglang.srt.layers.rotary_embedding.mrope import (
+    MRotaryEmbedding,
+    apply_interleaved_rope,
+)
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils import MultiPlatformOp
 from sglang.srt.model_executor.runner import get_is_capture_mode
@@ -36,6 +42,11 @@ def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
     max_padded_rows = max(block_q, _QSA_PREFILL_LOGITS_BUDGET_BYTES // bytes_per_row)
     max_padded_rows = max(block_q, max_padded_rows // block_q * block_q)
     return min(rows, max_padded_rows)
+
+
+# Groups a Gaudi prefill's compression pads past rows / ratio (``hpu_prefill_update``): one a sequence whose previous
+# chunk left a group open, for up to this many sequences in a forward.
+_PREFILL_EXTRA_GROUPS = 64
 
 
 class QSAIndexer(MultiPlatformOp):
@@ -80,6 +91,14 @@ class QSAIndexer(MultiPlatformOp):
             self.index_head_dim, eps=getattr(config, "rms_norm_eps", 1e-6)
         )
         self._rope_axis_map_cache = None
+        # Position ranks ``apply_rope_from_cache`` mirrors: by which ``get_cos_sin_with_position`` the embedding has.
+        cos_sin_source = type(rotary_emb).get_cos_sin_with_position
+        if cos_sin_source is MRotaryEmbedding.get_cos_sin_with_position:
+            self._cache_rope_ranks = (1, 2)
+        elif cos_sin_source is RotaryEmbedding.get_cos_sin_with_position:
+            self._cache_rope_ranks = (1,)
+        else:
+            self._cache_rope_ranks = ()
 
     @staticmethod
     def _validate_config(config) -> None:
@@ -157,6 +176,7 @@ class QSAIndexer(MultiPlatformOp):
         pool=None,
         cache_loc: torch.Tensor | None = None,
         q_heads_padded: int | None = None,
+        rope: Callable | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, bool]:
         qk, _ = self.index_qk_proj(hidden_states)
         token_k = qk[:, self.index_n_heads * self.index_head_dim :].reshape(
@@ -199,16 +219,21 @@ class QSAIndexer(MultiPlatformOp):
         q = self.q_layernorm(q_raw.reshape(-1, self.index_head_dim)).reshape(
             -1, self.index_n_heads, self.index_head_dim
         )
-        q = self.apply_rope(positions, q)
+        q = self.apply_rope(positions, q) if rope is None else rope(positions, q)
         return q, token_k, False
 
     def normalize_compressed_keys(
-        self, compressed_keys: torch.Tensor, block_positions: torch.Tensor
+        self,
+        compressed_keys: torch.Tensor,
+        block_positions: torch.Tensor,
+        rope: Callable | None = None,
     ) -> torch.Tensor:
         normalized = self.k_layernorm(
             compressed_keys.reshape(-1, self.index_head_dim)
         ).reshape(-1, self.index_kv_heads, self.index_head_dim)
-        return self.apply_rope(block_positions, normalized)
+        if rope is None:
+            return self.apply_rope(block_positions, normalized)
+        return rope(block_positions, normalized)
 
     def _use_fused_compress(self, pool) -> bool:
         return getattr(
@@ -422,6 +447,33 @@ class QSAIndexer(MultiPlatformOp):
         )
         return torch.cat([rotated, tensor[..., rotary_dim:]], dim=-1)
 
+    def apply_rope_from_cache(
+        self, positions: torch.Tensor, tensor: torch.Tensor
+    ) -> torch.Tensor:
+        """``apply_rope`` as a function of the embedding's cache alone: it reads no position back (the cache must
+        already cover ``positions``) and leaves nothing on the embedding - ``get_cos_sin_with_position`` stores
+        its result there, which a compiled step would bind as an output to rebind every call."""
+        rotary = self.rotary_emb
+        positions = positions.long()
+        if positions.ndim not in self._cache_rope_ranks:
+            raise NotImplementedError(
+                f"no cache-only RoPE for {type(rotary).__name__} with {positions.ndim}-D positions"
+            )
+        if positions.ndim == 1:
+            cos, sin = rotary.cos_sin_cache.index_select(0, positions).chunk(2, dim=-1)
+        else:
+            cos, sin = rotary.cos_sin_cache[positions].chunk(2, dim=-1)
+            if rotary.mrope_interleaved:
+                cos = apply_interleaved_rope(cos, rotary.mrope_section)
+                sin = apply_interleaved_rope(sin, rotary.mrope_section)
+            else:
+                sections = rotary.mrope_section
+                cos = torch.cat([m[i] for i, m in enumerate(cos.split(sections, dim=-1))], dim=-1)
+                sin = torch.cat([m[i] for i, m in enumerate(sin.split(sections, dim=-1))], dim=-1)
+        rotary_dim = rotary.rotary_dim
+        rotated = apply_rotary_emb(tensor[..., :rotary_dim], cos, sin, rotary.is_neox_style)
+        return torch.cat([rotated, tensor[..., rotary_dim:]], dim=-1)
+
     def select_prefill_tokens(
         self,
         q: torch.Tensor,
@@ -518,6 +570,120 @@ class QSAIndexer(MultiPlatformOp):
             compress_ratio=self.compress_ratio,
             token_topk=self.token_topk,
         )
+
+    def decode_step(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        *,
+        logical_positions: torch.Tensor,
+        sequence_lengths: torch.Tensor,
+        ring_slots: torch.Tensor,
+        write_locs: torch.Tensor,
+        group_ring_locs: torch.Tensor,
+        page_table: torch.Tensor,
+        compressed_lengths: torch.Tensor,
+        key_state: torch.Tensor,
+        rope_ring: torch.Tensor,
+        compressed_keys: torch.Tensor,
+        compressed_page_size: int,
+        token_slot_table: torch.Tensor,
+    ) -> torch.Tensor:
+        """``_forward_impl``'s paged decode (one query row a request) over its metadata's tensors and the pool's
+        buffers, written in place; tensors only, with shapes fixed by the batch and the table widths, so a
+        static-shape compiler takes it. The RoPE cache must already cover ``positions``
+        (``apply_rope_from_cache``). Returns the KV cache rows of the selected tokens [B, budget + ratio - 1], -1 for
+        none (``token_slot_table`` [B, T]: each row's position -> cache row)."""
+        rotate = self.apply_rope_from_cache
+        q, token_k, _ = self.project_qk(hidden_states, positions, rope=rotate)
+        ring = ring_slots.long()
+        key_state.index_copy_(0, ring, token_k.to(key_state.dtype))
+        rope = positions.long()
+        rope = rope.unsqueeze(1).expand(-1, 3) if rope.ndim == 1 else rope.transpose(0, 1)
+        rope_ring.index_copy_(0, ring, rope)
+        # A row that completes no group pools request slot 0's ring into the inert compressed slot 0.
+        groups = group_ring_locs.long()
+        key_groups = key_state.index_select(0, groups.reshape(-1)).view(
+            *groups.shape, self.index_kv_heads, self.index_head_dim
+        )
+        group_rope = self._rope_from_matrix(rope_ring.index_select(0, groups[:, 0]))
+        normalized = self.normalize_compressed_keys(
+            average_pool_qsa_keys(key_groups), group_rope, rope=rotate
+        )
+        compressed_keys.index_copy_(
+            0, write_locs.long(), normalized.to(compressed_keys.dtype)
+        )
+        # Gaudi selection kernels (hardware_backend/hpu/qsa_select.py): the top block_topk blocks of each row's
+        # complete groups and their tokens, at a cost that follows the row's length rather than the table width.
+        from sglang.srt.hardware_backend.hpu import qsa_select
+
+        if self.compress_ratio != qsa_select.RATIO or self.token_topk != self.block_topk * self.compress_ratio:
+            raise NotImplementedError("the Gaudi QSA selection kernels take compress ratio 4 and budget 4 * block_topk")
+        scores = qsa_select.decode_scores(
+            q,
+            compressed_keys.reshape(-1, compressed_page_size, self.index_kv_heads, self.index_head_dim),
+            page_table,
+        )
+        return qsa_select.select_decode_slots(
+            scores, compressed_lengths, logical_positions, sequence_lengths, token_slot_table,
+            block_topk=self.block_topk,
+        )
+
+    def hpu_prefill_project(self, hidden_states: torch.Tensor, positions: torch.Tensor) -> tuple:
+        """``project_qk`` of a Gaudi prefill's rows inside a compiled part: (q [rows, heads, dim], the token keys
+        [rows, kv heads, dim]), RoPE read from the embedding's cache (``apply_rope_from_cache``)."""
+        q, token_k, _ = self.project_qk(hidden_states, positions, rope=self.apply_rope_from_cache)
+        return q, token_k
+
+    def hpu_prefill_compressed(
+        self, token_k: torch.Tensor, rope_matrix: torch.Tensor, member_rows: torch.Tensor
+    ) -> torch.Tensor:
+        """The compressed key of each group a prefill completes: its ``ratio`` member rows of ``token_k`` (from
+        ``member_rows``, the first member's row) averaged, normalized and rotated to the first member's position
+        (``rope_matrix`` [rows, 3]); tensors only, so Gaudi compiles it (one graph a bucket of rows)."""
+        groups = member_rows.long().unsqueeze(1) + torch.arange(
+            self.compress_ratio, device=member_rows.device, dtype=torch.long
+        )
+        groups = groups.clamp_max(token_k.shape[0] - 1)
+        key_groups = token_k.index_select(0, groups.reshape(-1)).view(
+            groups.shape[0], self.compress_ratio, self.index_kv_heads, self.index_head_dim
+        )
+        rope = self._rope_from_matrix(rope_matrix.index_select(0, member_rows.long()))
+        return self.normalize_compressed_keys(
+            average_pool_qsa_keys(key_groups), rope, rope=self.apply_rope_from_cache
+        )
+
+    def hpu_prefill_update(self, token_k: torch.Tensor, positions: torch.Tensor, metadata, rows) -> None:
+        """A Gaudi prefill's indexer state, as ``update_key_state_and_compress`` writes it for an extend: each real
+        row's key and RoPE position into the pending ring, and the compressed key of each group the forward
+        completes (``hpu_prefill_compressed`` on the rows padded to their bucket, ``prefill_buckets``; the padded
+        groups write the inert compressed slot 0). ``token_k`` [rows.rows, ...] from ``hpu_prefill_project``."""
+        from sglang.srt.hardware_backend.hpu.prefill_buckets import pad_rows
+
+        tokens = rows.tokens
+        pool = metadata.token_to_kv_pool
+        if metadata.compress_member_rows is None or metadata.write_locs is None:
+            raise RuntimeError("a Gaudi QSA prefill needs the extend write plan (compress_member_rows, write_locs)")
+        state_slots = metadata.pending_ring_slots
+        if state_slots is None:
+            state_slots = self._pending_ring_slots(metadata, positions[:tokens].flatten(), True)
+        pool.set_qsa_key_state_buffer(self.layer_id, state_slots[:tokens], token_k[:tokens])
+        pool.set_qsa_rope_position_buffer(state_slots[:tokens], positions[..., :tokens])
+        groups = metadata.write_locs.numel()
+        if groups == 0:
+            return
+        # A forward completes about rows / ratio groups, plus a sequence's group left open by its previous chunk
+        # (2048 rows have completed 513).
+        padded = rows.rows // self.compress_ratio + _PREFILL_EXTRA_GROUPS
+        if groups > padded:
+            raise RuntimeError(f"a prefill of {tokens} rows completes {groups} QSA groups, past {padded}")
+        rope_matrix = metadata.extend_rope_matrix
+        if rope_matrix is None:
+            rope_matrix = build_rope_position_matrix(positions, tokens)
+        normalized = self.hpu_prefill_compressed(
+            token_k, pad_rows(rope_matrix, rows.rows), pad_rows(metadata.compress_member_rows, padded)
+        )
+        pool.set_qsa_compressed_k_buffer(self.layer_id, pad_rows(metadata.write_locs, padded), normalized)
 
     def _forward_impl(
         self,
@@ -643,6 +809,17 @@ class QSAIndexer(MultiPlatformOp):
         )
 
     def forward_xpu(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch,
+        indexer_metadata,
+    ) -> torch.Tensor:
+        return self._forward_impl(
+            hidden_states, positions, forward_batch, indexer_metadata
+        )
+
+    def forward_hpu(
         self,
         hidden_states: torch.Tensor,
         positions: torch.Tensor,

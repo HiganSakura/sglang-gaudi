@@ -5,7 +5,7 @@
 import logging
 from enum import Enum
 from functools import cached_property
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
 from torch.nn.parameter import UninitializedParameter
@@ -314,6 +314,9 @@ class FusedMoE(torch.nn.Module):
         enable_qwen35_fp8_deferred_finalize: Whether this concrete Qwen3.5
             layer may expose FlashInfer's block-FP8 deferred MoE output.
     """
+
+    # Set by hpu/moe.bind_table_moe on a Gaudi rank whose experts are a placement table.
+    hpu_table_moe: Optional[Callable] = None
 
     # True on shared-expert FusedMoE subclasses (e.g. Inkling's sink); lets
     # backend resolution distinguish them from routed experts.
@@ -1571,6 +1574,14 @@ class FusedMoE(torch.nn.Module):
         if self._dwdp_bound:
             dwdp_mgr = get_global_dwdp_manager()
             dwdp_mgr.wait_prefetch(self.layer_id)
+
+        # Gaudi placement-table experts (hpu/moe.bind_table_moe): tensor code a step program traces whole, without the
+        # dispatch tuple Dynamo cannot convert.  None for a tile wider than the operator's.
+        table_output = (
+            None if self.hpu_table_moe is None else self.hpu_table_moe(hidden_states, topk_output)
+        )
+        if table_output is not None:
+            return table_output[..., :origin_hidden_states_dim].contiguous()
 
         dispatch_output = self._dispatch_with_pre_quant(
             hidden_states, topk_output, pre_quant_input

@@ -220,6 +220,11 @@ class BaseMultimodalProcessor(ABC):
     # Set by processors that already build input_ids from the request's own
     # tokens, so the retokenize-avoidance rebuild below has nothing to add.
     preserve_processor_input_ids = False
+    # Image-only requests may arrive as token ids (the chat template's ids, one image placeholder token an image):
+    # the HF processor then sees only the images and a placeholder text, and each placeholder is expanded in the
+    # ids, so a long conversation is never decoded, re-tokenized or scanned in Python (an agent session resends it
+    # every turn). Processors whose placeholder expansion is a plain repeat of the image token opt in.
+    accepts_token_ids_with_images = False
     # None lets the worker count follow where preprocessing actually runs; a
     # model that measured its own optimum assigns a number instead. See
     # `_resolve_auto_mm_processor_worker_num`.
@@ -1237,6 +1242,25 @@ class BaseMultimodalProcessor(ABC):
         BaseMultimodalProcessor.validate_mm_data(image_data, video_data, audio_data)
 
         input_ids = prompt if isinstance(prompt, list) else None
+        if (
+            input_ids is not None
+            and self.accepts_token_ids_with_images
+            and image_data
+            and not video_data
+            and not audio_data
+            and multimodal_tokens.image_token_id is not None
+            and input_ids.count(multimodal_tokens.image_token_id) == len(image_data)
+        ):
+            # Token-id prompt, one placeholder an image: load the images, keep the ids, no decode.
+            return await self.fast_load_mm_data(
+                prompt=input_ids,
+                multimodal_tokens=multimodal_tokens,
+                image_data=image_data,
+                return_text=False,
+                discard_alpha_channel=discard_alpha_channel,
+                audio_sample_rate=audio_sample_rate,
+                input_ids=input_ids,
+            )
         if input_ids is not None and self._all_mm_data_is_preprocessed(
             image_data, video_data, audio_data
         ):
@@ -1329,6 +1353,8 @@ class BaseMultimodalProcessor(ABC):
         if isinstance(prompt, list) and return_text:
             assert len(prompt) and isinstance(prompt[0], int)
             prompt_str = self._tokenizer.decode(prompt)
+        elif isinstance(prompt, list):
+            prompt_str = ""  # token ids kept as they are (accepts_token_ids_with_images)
         else:
             assert isinstance(prompt, str)
             prompt_str = prompt
@@ -1730,6 +1756,17 @@ class BaseMultimodalProcessor(ABC):
                     item.precomputed_embeddings
                 )
 
+    def _image_token_counts_from_output(self, ret, n_images: int) -> List[int]:
+        """Each image's expanded token count from the processor output's ``image_grid_thw`` (merged patches)."""
+        grid = ret.get("image_grid_thw") if isinstance(ret, dict) else getattr(ret, "image_grid_thw", None)
+        merge = getattr(getattr(self._processor, "image_processor", None), "merge_size", None)
+        if grid is None or merge is None:
+            raise ValueError("the processor output has no image_grid_thw / merge_size")
+        grid = torch.as_tensor(grid).reshape(-1, 3)
+        if grid.shape[0] != n_images:
+            raise ValueError(f"{grid.shape[0]} image grids for {n_images} images")
+        return [int(t * h * w) // (merge * merge) for t, h, w in grid.tolist()]
+
     def resolve_image_token_counts(self, images: List) -> List[int]:
         """Per-image expanded token counts, computed without re-tokenizing.
 
@@ -1832,6 +1869,44 @@ class BaseMultimodalProcessor(ABC):
         # Process items and get input_ids
         all_collected_items: list[MultimodalDataItem] = []
         input_ids = None
+        # Token-id prompt with images only (accepts_token_ids_with_images): the processor gets the images and a
+        # placeholder text; each image placeholder in the ids is expanded to the image's token count.
+        token_id_images = (
+            self.accepts_token_ids_with_images
+            and raw_images
+            and not raw_audios
+            and not raw_videos
+            and not dict_items
+            and not base_output.input_text
+            and isinstance(base_output.input_ids, list)
+            and mm_tokens.image_token_id is not None
+            and isinstance(mm_tokens.image_token, str)
+        )
+        if token_id_images:
+            if processor_override is not None:
+                kwargs["processor"] = processor
+            placeholder_text = mm_tokens.image_token * len(raw_images)
+            collected_items, placeholder_ids, ret = self._process_and_collect_mm_items(
+                input_text=placeholder_text,
+                images=raw_images,
+                **kwargs,
+            )
+            counts = self._image_token_counts_from_output(ret, len(raw_images))
+            if sum(counts) != int((placeholder_ids == mm_tokens.image_token_id).sum().item()):
+                raise ValueError(
+                    f"image token counts {counts} disagree with the processor's placeholder expansion"
+                )
+            input_ids = torch.tensor(
+                self._expand_input_ids(base_output.input_ids, counts, mm_tokens.image_token_id),
+                dtype=torch.long,
+            )
+            ret = dict(ret)
+            ret["input_ids"] = input_ids.unsqueeze(0)
+            ret.pop("attention_mask", None)
+            all_collected_items = collected_items
+            for mm_item in all_collected_items:
+                mm_item.offsets = None
+            raw_images, raw_audios, raw_videos = [], [], []
         # Handle raw items (need processing)
         if raw_images or raw_audios or raw_videos:
             if processor_override is not None:
@@ -1887,7 +1962,7 @@ class BaseMultimodalProcessor(ABC):
                     logger.warning(
                         f"Due to {e}, falling back to decode+retokenize, which may change prompt length (token drift)."
                     )
-        else:
+        elif not token_id_images:
             ret = None
 
         # Handle dict items (processed or precomputed)

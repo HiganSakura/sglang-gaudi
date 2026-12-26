@@ -87,7 +87,10 @@ class EncoderConfig(ModelConfig):
     # so TP-shard the encoder across those otherwise-unused GPUs instead of
     # leaving it on the DiT TP group. None keeps that TP group; the other modes
     # override it with a wider group selected by finalize_encoder_folding.
-    parallel_folding_mode: Literal["sp", "world", "replica"] | None = None
+    parallel_folding_mode: Literal["sp", "world", "replica", "replica_slices"] | None = None
+    # "replica_slices": the replica split into consecutive groups of this many ranks, each folding its own encoder
+    # copy (an explicit fold whose dims do not divide the whole replica, e.g. 64 heads over 6 ranks).
+    parallel_folding_size: int | None = None
 
 
 @dataclass

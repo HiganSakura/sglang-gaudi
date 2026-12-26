@@ -7,7 +7,10 @@ from typing import Any
 
 import msgspec
 
-from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.sample.sampling_params import (
+    DataType,
+    SamplingParams,
+)
 
 _MINIMAX_H3_MAX_SIGNED_SEED = (1 << 63) - 1
 
@@ -53,6 +56,12 @@ class MiniMaxH3SamplingParams(SamplingParams):
     conditions: list[dict[str, Any]] | None = None
     target: dict[str, Any] | None = None
     audio_flow_shift: float | None = None
+    # Block-sparse attention (approximate, AOT blocks): forwards from this denoise step on attend the text/audio
+    # prefix and a band of neighbouring frames only. None attends densely throughout.
+    sparse_attention_dense_steps: int | None = None
+    # Shrink the reference images until the job fits this server's compiled shapes, instead of refusing it (413).
+    fit_references: bool = field(default=False, metadata={"batch_sig_exclude": True})
+    # None/"decoded_files": an MP4 clip with audio. "still": a PNG of frame 0 of the 5-frame clip, no audio.
     output_mode: str | None = field(
         default=None,
         metadata={"batch_sig_exclude": True},
@@ -71,6 +80,11 @@ class MiniMaxH3SamplingParams(SamplingParams):
                 "output_mode",
                 "imgvid_cond_noise_aug_for_inference",
                 "audio_cond_noise_aug_for_inference",
+                # Opt-in step skipping (approximate): {"enable_spectrum": true, "spectrum_params": {...}}.
+                "enable_spectrum",
+                "spectrum_params",
+                "sparse_attention_dense_steps",
+                "fit_references",
             }
         )
 
@@ -90,9 +104,61 @@ class MiniMaxH3SamplingParams(SamplingParams):
     ) -> dict[str, Any]:
         return cls._video_hooks().lower_video_request_kwargs(request, kwargs)
 
+    @classmethod
+    def lower_image_request_to_video(cls, request: Any) -> dict[str, Any]:
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.image_request import (
+            minimax_h3_image_request_video_body,
+        )
+
+        return minimax_h3_image_request_video_body(request)
+
+    @classmethod
+    def image_requests_refusal(cls) -> str | None:
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.release_metadata import (
+            minimax_h3_served_release_metadata,
+        )
+
+        metadata = minimax_h3_served_release_metadata()
+        if metadata is not None and "t2va" not in metadata.tasks:
+            return (
+                f"this MiniMax H3 server (partition {metadata.partition!r}, tasks {list(metadata.tasks)!r}) "
+                "does not serve images: an image is a t2va job; send it to the image server"
+            )
+        return None
+
+    @classmethod
+    def image_edits_refusal(cls) -> str:
+        return (
+            "MiniMax H3 images are text-to-image only (task t2va): an image input makes the job fl2va, "
+            "which does not fit an image server's memory"
+        )
+
+    @classmethod
+    def image_response_usage(
+        cls, *, prompt: str, image_sizes: list[tuple[int, int]]
+    ) -> dict[str, Any]:
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.image_request import (
+            minimax_h3_image_usage,
+            minimax_h3_prompt_text_tokens,
+        )
+
+        return minimax_h3_image_usage(
+            text_tokens=minimax_h3_prompt_text_tokens(prompt), image_sizes=image_sizes
+        )
+
+    @classmethod
+    def default_image_response_format(cls) -> str:
+        return "b64_json"
+
     def prepare_video_request_for_queue(self, req: Any) -> None:
         hooks = self._video_hooks()
         hooks.validate_sampling_params(self)
+        # A task this server's partition does not serve is refused now, not after it was queued.
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.release_metadata import (
+            minimax_h3_check_served_task,
+        )
+
+        minimax_h3_check_served_task(self.task)
         hooks.prepare_for_queue_sync(req)
 
     def expand_video_request_outputs_for_queue(self, req: Any) -> list[Any]:
@@ -147,15 +213,26 @@ class MiniMaxH3SamplingParams(SamplingParams):
         self.task = task
         self.conditions = conditions
         self.target = self._synthetic_warmup_target(req, server_args)
+        if "duration_seconds" not in self.target:
+            from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.constants import (
+                MINIMAX_H3_OUTPUT_MODE_STILL,
+            )
+
+            self.output_mode = MINIMAX_H3_OUTPUT_MODE_STILL
+            self.data_type = DataType.IMAGE
         selected_seed = req.seed if isinstance(req.seed, int) else int(req.seed[0])
         req.extra.update(self.build_request_extra(_seed_override=int(selected_seed)))
         self._video_hooks().prepare_for_queue_sync(req)
 
     @staticmethod
     def _synthetic_warmup_target(req: Any, server_args: Any) -> dict[str, Any]:
-        """Warmup canvas from ``--warmup-num-frames`` / ``--warmup-resolutions``."""
+        """Warmup canvas from ``--warmup-num-frames`` / ``--warmup-resolutions``.
+
+        A warm-up of at most the still frame count has no duration: it runs as a still.
+        """
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.constants import (
             MINIMAX_H3_RECOMMENDED_SHORT_EDGE,
+            MINIMAX_H3_STILL_FRAME_COUNT,
             MINIMAX_H3_SUPPORTED_FPS,
         )
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.task_profiles import (
@@ -168,9 +245,12 @@ class MiniMaxH3SamplingParams(SamplingParams):
             "duration_seconds": 5.0,
         }
         if server_args.warmup_num_frames is not None:
-            target["duration_seconds"] = (
-                server_args.warmup_num_frames / MINIMAX_H3_SUPPORTED_FPS
-            )
+            if server_args.warmup_num_frames <= MINIMAX_H3_STILL_FRAME_COUNT:
+                del target["duration_seconds"]
+            else:
+                target["duration_seconds"] = (
+                    server_args.warmup_num_frames / MINIMAX_H3_SUPPORTED_FPS
+                )
         if server_args.warmup_resolutions is not None:
             ratio = req.width / req.height
 
@@ -181,7 +261,7 @@ class MiniMaxH3SamplingParams(SamplingParams):
             target["aspect_ratio"] = min(MINIMAX_H3_FINITE_ASPECT_RATIOS, key=distance)
         return target
 
-    def project_video_queued_job_fields(self, req: Any) -> dict[str, str]:
+    def project_video_queued_job_fields(self, req: Any) -> dict[str, Any]:
         return self._video_hooks().project_queued_job_fields(req)
 
     def validate_video_final_outputs(
@@ -208,6 +288,16 @@ class MiniMaxH3SamplingParams(SamplingParams):
         super()._adjust(server_args)
         self.fps = 24
         self.num_frames = 1
+
+    def _adjust_visual_fields(self, server_args, pipeline_config) -> None:
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.constants import (
+            MINIMAX_H3_OUTPUT_MODE_STILL,
+        )
+
+        # Before the base names the output file, so a still gets the .png extension and the image save path.
+        if self.output_mode == MINIMAX_H3_OUTPUT_MODE_STILL:
+            self.data_type = DataType.IMAGE
+        super()._adjust_visual_fields(server_args, pipeline_config)
 
     def _validate(self) -> None:
         self.fps = 24
@@ -240,6 +330,17 @@ class MiniMaxH3SamplingParams(SamplingParams):
                 "MiniMax H3 does not support enable_teacache: its packed "
                 "video/audio denoise loop has no lossless TeaCache contract"
             )
+        if self.sparse_attention_dense_steps is not None and (
+            isinstance(self.sparse_attention_dense_steps, bool)
+            or not isinstance(self.sparse_attention_dense_steps, int)
+            or self.sparse_attention_dense_steps < 0
+        ):
+            raise ValueError(
+                "MiniMax H3 sparse_attention_dense_steps must be a non-negative integer, got "
+                f"{self.sparse_attention_dense_steps!r}"
+            )
+        if not isinstance(self.fit_references, bool):
+            raise ValueError(f"MiniMax H3 fit_references must be a boolean, got {self.fit_references!r}")
         if self.enable_spectrum:
             if self.quality == "high":
                 raise ValueError(
@@ -311,6 +412,7 @@ class MiniMaxH3SamplingParams(SamplingParams):
                     target=self.target,
                     flow_shift=self.flow_shift,
                     audio_flow_shift=self.audio_flow_shift,
+                    output_mode=self.output_mode,
                     seed=(
                         _seed_override
                         if _seed_override is not None

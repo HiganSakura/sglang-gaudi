@@ -31,7 +31,7 @@ from sglang.srt.speculative.spec_utils import (
     record_stream_each,
     record_stream_for_v2_verify,
 )
-from sglang.srt.utils import is_cpu
+from sglang.srt.utils import is_cpu, is_hpu
 from sglang.srt.utils.async_probe import (
     maybe_detect_inf,
     maybe_detect_nan,
@@ -40,6 +40,7 @@ from sglang.srt.utils.async_probe import (
 from sglang.srt.utils.common import is_npu
 
 _is_cpu = is_cpu()
+_is_hpu = is_hpu()
 _is_npu = is_npu()
 
 if _is_cpu:
@@ -231,7 +232,18 @@ def prepare_for_draft(
                 dtype=torch.int64,
                 device=batch.device,
             )
-            if _is_cpu:
+            if _is_hpu:
+                from sglang.srt.hardware_backend.hpu.spec_chain import assign_draft_cache_locs
+
+                assign_draft_cache_locs(
+                    batch.req_pool_indices,
+                    req_to_token_pool.req_to_token,
+                    batch.seq_lens,
+                    batch.out_cache_loc,
+                    topk,
+                    num_steps,
+                )
+            elif _is_cpu:
                 assign_draft_cache_locs_contiguous_cpu(
                     batch.req_pool_indices,
                     req_to_token_pool.req_to_token,

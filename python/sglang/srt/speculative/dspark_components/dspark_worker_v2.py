@@ -463,10 +463,18 @@ class DSparkWorkerV2(BaseSpecWorker):
             "update_mamba_state_after_mtp_verify",
         )
 
-    def init_cuda_graphs(self):
+    def init_cuda_graphs(self, capture_decode_cuda_graph: bool = True):
+        # The scheduler calls this with capture_decode_cuda_graph= (scheduler.py:1121),
+        # exactly as it calls the target worker's, and this method previously took no
+        # argument at all - so the call raised TypeError before reaching any device
+        # work.  The value is combined with the worker's own allowance rather than
+        # replacing it: the caller decides globally, this worker decides whether the
+        # draft may capture.  Honour both, which is what the sibling workers do.
         if not self._hosts_draft:
             return
-        capture_decode_cuda_graph = self._decode_graph_allowed
+        capture_decode_cuda_graph = (
+            capture_decode_cuda_graph and self._decode_graph_allowed
+        )
         available_mem = self._tp_sync.available_memory_gb(
             SpecTpSyncSite.DSPARK_MEM,
             self.device,
@@ -638,6 +646,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             draft_seq_lens,
             ctx_lens,
             int(sum(batch.extend_lens)),
+            batch.prefix_lens,
+            batch.extend_lens,
         )
         # unified_kv injects into the SWA ring keyed by (draft req slot, position);
         # thread the per-token state_slot + the req's final position so the

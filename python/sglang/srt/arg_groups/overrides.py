@@ -69,6 +69,7 @@ from sglang.srt.utils.common import (
     get_quantization_config,
     is_fi_a2a_supported,
     is_gfx95_supported,
+    is_hpu,
     xpu_has_xmx_support,
 )
 
@@ -412,6 +413,10 @@ _MAMBA_EXTRA_BUFFER_ARCHS = frozenset(
 def supports_mamba_cache_extra_buffer(view: Any, model_arch: str) -> bool:
     """Whether ``model_arch`` supports the extra_buffer strategy on the
     configured linear-attention backend (pure read)."""
+    # The extra_buffer track/scatter kernels are Triton. On Gaudi only Qwen4-Exp tracks: its GDN prefill snapshots in
+    # hpu.gdn.chunk_gated_delta_rule and its decode program's caller copies the slots (Qwen4ExpModel._replay_decode).
+    if is_hpu():
+        return model_arch == "Qwen4ExpForConditionalGeneration"
     if get_platform().is_xpu:
         return False
     if model_arch in _MAMBA_EXTRA_BUFFER_ARCHS:

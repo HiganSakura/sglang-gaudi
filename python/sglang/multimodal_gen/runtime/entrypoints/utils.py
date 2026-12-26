@@ -325,6 +325,14 @@ def _resolve_ffmpeg_exe() -> str:
 X264_PRESET = "fast"
 
 
+def _faststart_flags(path: str) -> list[str]:
+    """`-movflags +faststart` for MP4/MOV outputs: the index (moov) goes before the media data, so a browser or
+    player starts playing while the file is still downloading instead of fetching it whole first."""
+    if os.path.splitext(path)[1].lower() in (".mp4", ".m4v", ".mov"):
+        return ["-movflags", "+faststart"]
+    return []
+
+
 def _x264_auto_thread_count(height: int) -> int:
     """Match x264's auto frame-thread count for progressive video."""
     try:
@@ -464,6 +472,7 @@ def _try_save_cuda_video_direct(
                 "-map",
                 "1:a:0",
             ]
+        command += _faststart_flags(save_file_path)
         command += ["-v", "warning", save_file_path]
 
         with tempfile.TemporaryFile() as stderr_file:
@@ -646,6 +655,7 @@ def _mux_audio_np_into_mp4(
                 "aac",
                 "-strict",
                 "experimental",
+                *_faststart_flags(merged_path),
                 merged_path,
             ],
             check=True,
@@ -742,7 +752,7 @@ def _try_save_video_with_audio(
             quality=quality,
             audio_path=tmp_wav_path,
             audio_codec="aac",
-            output_params=["-preset", X264_PRESET],
+            output_params=["-preset", X264_PRESET, *_faststart_flags(save_file_path)],
         )
         return True
     except Exception as e:
@@ -976,7 +986,7 @@ def save_materialized_output(
                 format=output_format,
                 codec="libx264",
                 quality=quality,
-                output_params=["-preset", X264_PRESET],
+                output_params=["-preset", X264_PRESET, *_faststart_flags(save_file_path)],
             )
 
             _maybe_mux_audio_into_mp4(

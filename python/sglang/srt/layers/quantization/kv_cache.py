@@ -7,12 +7,18 @@ import logging
 import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+from sglang.srt.utils import is_hpu
 from sglang.srt.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _host_scalar(value: torch.Tensor) -> float:
+    """Read a (possibly device-resident) scalar tensor as a Python float."""
+    return float(value.detach().to("cpu").reshape(-1)[0].float())
 
 
 class BaseKVCacheMethod(QuantizeMethodBase):
@@ -49,6 +55,28 @@ class BaseKVCacheMethod(QuantizeMethodBase):
         raise RuntimeError(f"{self.__class__.__name__}.apply should not be called.")
 
     def process_weights_after_loading(self, layer) -> None:
+        if is_hpu():
+            # Gaudi compiles one graph per op and cannot evaluate a device
+            # scalar inside a Python condition, so the two scales are read on
+            # the host first; the branches below only do host arithmetic.
+            host_k_scale, host_v_scale = (
+                _host_scalar(layer.k_scale),
+                _host_scalar(layer.v_scale),
+            )
+            if host_k_scale > 0.0 and host_v_scale > 0.0:
+                k_scale, v_scale = host_k_scale, host_v_scale
+            elif host_k_scale <= 0.0 and host_v_scale <= 0.0:
+                k_scale, v_scale = 1.0, 1.0
+            else:
+                k_scale = v_scale = max(host_k_scale, host_v_scale)
+            if not isinstance(k_scale, float) or not isinstance(v_scale, float):
+                raise ValueError(
+                    "Only support per-tensor scaling factor for fp8 KV cache"
+                )
+            layer.k_scale.copy_(torch.tensor(k_scale, dtype=layer.k_scale.dtype))
+            layer.v_scale.copy_(torch.tensor(v_scale, dtype=layer.v_scale.dtype))
+            return
+
         if layer.k_scale > 0.0 and layer.v_scale > 0.0:
             # We prefer to use separate k_scale and v_scale if present
             k_scale = layer.k_scale.to("cpu").tolist()

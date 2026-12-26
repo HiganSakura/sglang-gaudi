@@ -2437,6 +2437,38 @@ class TestQwen3CoderDetector(unittest.TestCase):
 
     # ==================== Streaming Tests ====================
 
+    def _stream_chars(self, text):
+        detector = Qwen3CoderDetector()
+        normal, calls = "", []
+        for ch in text:
+            result = detector.parse_streaming_increment(ch, self.tools)
+            normal += result.normal_text
+            calls.extend(result.calls)
+        end = detector.finish(self.tools)
+        return normal + end.normal_text, calls + end.calls
+
+    def test_streaming_stray_tags_never_open_a_nameless_call(self):
+        """Every streamed tool-call index must first appear with a name; clients
+        such as opencode abort the stream on an argument delta for an unseen index."""
+        prose = "Close it with </function> or <parameter=x> and write <function=f>."
+        normal, calls = self._stream_chars(prose)
+        self.assertEqual(normal, prose)
+        self.assertEqual(calls, [])
+
+        normal, calls = self._stream_chars(
+            "<tool_call>\n<parameter=location>\nBoston\n</parameter>\n</function>\n</tool_call>"
+        )
+        self.assertEqual(calls, [])
+
+        _, calls = self._stream_chars(
+            "<tool_call>\n<function=get_current_weather>\n<parameter=location>\nBoston\n"
+            "</parameter>\n</tool_call>"
+        )
+        self.assertEqual(calls[0].name, "get_current_weather")
+        self.assertTrue(all(c.tool_index == 0 for c in calls))
+        args = "".join(c.parameters for c in calls)
+        self.assertEqual(json.loads(args), {"location": "Boston"})
+
     def test_streaming_single_tool_call(self):
         """
         Test streaming parsing of a single tool call.

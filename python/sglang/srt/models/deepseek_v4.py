@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import functools
 import logging
+import os
 import time
 from array import array
 from contextlib import contextmanager, nullcontext
@@ -51,6 +52,13 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+from sglang.srt.hardware_backend.hpu import decode_pull as hpu_decode_pull
+from sglang.srt.hardware_backend.hpu.dsv4 import capture as hpu_dsv4_capture
+from sglang.srt.hardware_backend.hpu.dsv4 import device_engram as hpu_device_engram
+from sglang.srt.hardware_backend.hpu.dsv4 import layer_tap as hpu_layer_tap
+from sglang.srt.hardware_backend.hpu.dsv4 import router as hpu_dsv4_router
+from sglang.srt.hardware_backend.hpu.dsv4 import step_head as hpu_dsv4_step_head
+from sglang.srt.hardware_backend.hpu.lazy import flush_lazy_graph
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import (
     Dsv4NpuRoPE,
     prime_rope_cos_sin,
@@ -91,6 +99,7 @@ from sglang.srt.layers.dp_attention import (
     dp_reduce_scatter_tensor,
     dp_reduce_scatterv_async,
     dp_scatter,
+    get_dp_device,
     get_dp_global_num_tokens,
     get_dp_tbo_comm_stream,
     get_global_dp_buffer,
@@ -105,7 +114,11 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.layers.engram import Engram, EngramHasher, EngramLayout
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ColumnParallelLinear, RowParallelLinear
-from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
+from sglang.srt.layers.logits_processor import (
+    LogitsMetadata,
+    LogitsProcessor,
+    LogitsProcessorOutput,
+)
 from sglang.srt.layers.moe import get_moe_a2a_backend, should_use_dp_reduce_scatterv
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.utils import (
@@ -207,6 +220,9 @@ if _is_npu:
     import torch_npu
 
 
+# Decode steps whose engram host inputs are checked against the device batch.
+_ENGRAM_HOST_CHECKS = [3]
+
 class MhcOps(NamedTuple):
     hc_split_sinkhorn: Callable[..., Any]
     mhc_fused_post_pre: Optional[Callable[..., Any]]
@@ -244,6 +260,31 @@ def _get_mhc_ops() -> MhcOps:
             fused_hc_head=fused_hc_head,
         )
 
+    if _ALL_NATIVE and get_platform().is_hpu:
+        # Gaudi gets the probe-free mHC entry points: the ``is_hpu()`` probe in
+        # the portable functions is the decode capture's largest source of graph
+        # breaks, and the native Sinkhorn kernel lets it go without changing the
+        # arithmetic (``mhc.py``).  The operator handle is resolved here, once,
+        # because ``torch.ops`` cannot be walked inside a graph.  Gated on the
+        # all-native flag: the wrapper and the dispatching function are not
+        # interchangeable once the operator is available (``ARCHIVE.md``
+        # 6.4).
+        from sglang.kernels.ops.layernorm.mhc import (
+            hpu_hc_split_sinkhorn,
+            mhc_fused_post_pre,
+            warm_hpu_sinkhorn,
+        )
+
+        warm_hpu_sinkhorn()
+        return MhcOps(
+            hc_split_sinkhorn=hpu_hc_split_sinkhorn,
+            mhc_fused_post_pre=mhc_fused_post_pre,
+            npu_hc_pre=None,
+            mhc_pre=None,
+            mhc_post=None,
+            fused_hc_head=None,
+        )
+
     from sglang.kernels.ops.layernorm.mhc import (
         hc_split_sinkhorn,
         mhc_fused_post_pre,
@@ -260,7 +301,49 @@ def _get_mhc_ops() -> MhcOps:
     )
 
 
+@functools.cache
+def _get_hc_combine() -> Callable[..., Any]:
+    """The ``hc_combine`` to call, resolved once per process.
+
+    Gaudi gets the probe-free native-backed function (the ``is_hpu()`` probe in
+    the portable one is a decode capture graph break); every other platform gets
+    the dispatching function.
+    """
+    if _ALL_NATIVE and get_platform().is_hpu:
+        from sglang.kernels.ops.layernorm.mhc import hpu_hc_combine
+
+        return hpu_hc_combine
+    from sglang.kernels.ops.layernorm.mhc import hc_combine
+
+    return hc_combine
+
+
+
+@functools.cache
+def _get_hpu_prefill_mhc_post() -> Optional[Callable[..., Any]]:
+    """Gaudi's native mHC post for prefill rows, resolved once per process; None off Gaudi's all-native path.
+
+    The portable expression is six eager launches per call, and eager prefill is launch-bound
+    (SERVING_PERFORMANCE.md 434).  1Cat's prompt program serves the same operator.
+    """
+    if _ALL_NATIVE and get_platform().is_hpu:
+        return torch.ops.custom_op.custom_deepseek_v41_prefill_mhc_post_gaudi2
+    return None
+
 logger = logging.getLogger(__name__)
+
+# ``SGLANG_DP_USE_REDUCE_SCATTER`` picks the MoE combine's collective in the
+# MAX_LEN decode path, and ``_run_moe_ffn_dp_sync`` reads it *inside* the
+# decode capture.  That read is one graph break per layer - and once per
+# decoded token, because the capture keeps the layer loop - for a value that is
+# fixed for the process and that nothing ever sets at runtime (the only other
+# reader, ``distributed/parallel_state.py``, also just calls ``get()``): its
+# default is the callable ``_default_hip``, and Dynamo resolves it through the
+# ``callable`` polyfill, which refuses to inline and lands on
+# ``torch/_dynamo/polyfills/__init__.py`` (``STEP_LATENCY_NOTES.md`` 6.29).
+# Hoisting it to a module constant turns the read into an ordinary guard; the
+# value is identical, so the combine's collective is unchanged.
+_DP_USE_REDUCE_SCATTER = envs.SGLANG_DP_USE_REDUCE_SCATTER.get()
 
 _FP8_WO_A_GEMM = envs.SGLANG_OPT_FP8_WO_A_GEMM.get()
 _FP8_WO_A_UE8M0 = _FP8_WO_A_GEMM and DEEPGEMM_SCALE_UE8M0
@@ -576,6 +659,245 @@ def make_hc_head_params(
         nn.Parameter(torch.empty(hc_mult, hc_dim, dtype=torch.float32)),
         nn.Parameter(torch.empty(hc_mult, dtype=torch.float32)),
         nn.Parameter(torch.empty(1, dtype=torch.float32)),
+    )
+
+
+_MHC_GATES_OP_NAME = "custom_deepseek_v41_mhc_gates_f32_gaudi2"
+_MHC_GATES_OP: Optional[Callable] = None
+_MHC_GATES_RESOLVED = False
+# Opt-in, via ``SGLANG_HPU_DSV4_MHC_GATES_FUSED``.  The
+# fusion is numerically free on its own (2.4e-7 fp32 against the portable
+# path), but it also deletes the ``is_hpu()`` graph break inside
+# ``hc_split_sinkhorn``, and that break is load-bearing: it is what decides
+# where the decode capture's regions fall.  Measured on ``~/E121`` against
+# ``~/E113`` - 4.6 ms a step faster, first decode step drifting 0.031, 16 of 24
+# sweep prompts unchanged (``STEP_LATENCY_NOTES.md`` 6.27) - so the served
+# default stays bit-identical and the fusion is asked for explicitly.
+_PREPARE_HC_WEIGHTS = os.environ.get(
+    "SGLANG_HPU_DSV4_PREPARE_HC_WEIGHTS", "0"
+).lower() in ("1", "true")
+_MHC_GATES_FUSED = os.environ.get("SGLANG_HPU_DSV4_MHC_GATES_FUSED", "0").lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+    "decode",
+)
+# ``decode``: decode steps only. On four cards the regrouped prefill regions move the gate's two marginal prompts past
+# the breach margin (France 1.4 -> 2.75 nats), while decode is where the fusion saves 9 ms a step.
+_MHC_GATES_DECODE_ONLY = os.environ.get("SGLANG_HPU_DSV4_MHC_GATES_FUSED", "0").lower() == "decode"
+
+
+def _mhc_gates_op() -> Optional[Callable]:
+    """The native fused mHC gate operator, or ``None`` when the build lacks it.
+
+    ``custom_deepseek_v41_mhc_gates_f32_gaudi2`` folds the pre/post split, both
+    sigmoids, the row softmax and the Sinkhorn iterations of
+    ``hc_split_sinkhorn`` into one node, and it is what lets the Gaudi decode
+    capture fold the mHC block instead of breaking on ``is_hpu()`` inside it.
+    Resolving the operator walks ``torch.ops``, which Dynamo cannot trace, so
+    the Gaudi step warm-up calls this once before the capture traces the layer
+    loop; afterwards it is a global read.
+    """
+    global _MHC_GATES_OP, _MHC_GATES_RESOLVED
+    if not _MHC_GATES_RESOLVED:
+        _MHC_GATES_RESOLVED = True
+        from sglang.srt.hardware_backend.hpu import native
+
+        try:
+            native.load()
+        except Exception:
+            # Every caller keeps the portable Sinkhorn loop, so a host without
+            # the extension still serves.  Say so once rather than degrade
+            # silently.
+            logger.info(
+                "the native Gaudi DeepSeek-V4.1 extension is unavailable; the "
+                "mHC gates keep the portable Sinkhorn loop"
+            )
+        else:
+            _MHC_GATES_OP = getattr(torch.ops.custom_op, _MHC_GATES_OP_NAME, None)
+            if _MHC_GATES_OP is None:
+                logger.info(
+                    "the native Gaudi extension does not register %s; the mHC "
+                    "gates keep the portable Sinkhorn loop",
+                    _MHC_GATES_OP_NAME,
+                )
+    return _MHC_GATES_OP
+
+
+def _decode_step() -> bool:
+    from sglang.srt.hardware_backend.hpu import moe as _hpu_moe
+
+    return _hpu_moe._DECODE_STEP[0]
+
+
+def _fused_hc_gates(
+    projection: torch.Tensor,
+    rrms: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    hc_mult: int,
+    sinkhorn_iters: int,
+    eps: float,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """The fused mHC gate block, or ``None`` when it does not apply.
+
+    ``projection`` and ``rrms`` are the two halves of the portable path's
+    ``mixes`` (``mixes = projection * rrms``); the operator applies that
+    product itself.  The guards mirror its contract - ``(2 + hc_mult) *
+    hc_mult`` columns and at most 2048 rows - plus the parameters the reference
+    implementation pins.  Measured against the portable path on Gaudi2: max
+    absolute difference 2.4e-7 over T in {1..2048}, i.e. sub-ULP fp32.
+    """
+    if (
+        not _MHC_GATES_FUSED
+        or (_MHC_GATES_DECODE_ONLY and not _decode_step())
+        or projection.device.type != "hpu"
+        or projection.dim() != 2
+        or projection.shape[1] != (2 + hc_mult) * hc_mult
+        or hc_mult != 4
+        or sinkhorn_iters != 20
+        or eps != 1e-6
+        or not 0 < projection.shape[0] <= 2048
+    ):
+        return None
+    operation = _mhc_gates_op()
+    if operation is None:
+        return None
+    gates = operation(
+        projection.contiguous(),
+        rrms.contiguous(),
+        hc_scale.contiguous(),
+        hc_base.contiguous(),
+    )
+    return (
+        gates[:, :hc_mult],
+        gates[:, hc_mult : 2 * hc_mult],
+        gates[:, 2 * hc_mult :].reshape(-1, hc_mult, hc_mult),
+    )
+
+
+# --- the all-native mHC path ------------------------------------------------
+#
+# The reference's own Gaudi gate sequence (``vllm_gaudi/ops/deepseek_v41_math.py:263``)
+# is three operators: ``control_gemv_rrms_bf16`` (the control projection and the
+# RMS reduction in one bf16 pass), ``mhc_gates_f32`` (both sigmoids, the row
+# softmax and the Sinkhorn) and ``final_collapse_norm_bf16`` for the collapse.
+# ``hardware_backend/hpu/dsv4/math.py`` is a line-for-line port of that module
+# and already implements the sequence - but the decode path never calls it
+# (``ARCHIVE.md`` section 1).  This is the decode path adopting it.
+#
+# It is opt-in and strictly gated.  6.35 proved that one native op inside a torch
+# forward moves the answer by 1 ULP and that this model is 1-ULP chaotic, so the
+# flag is for the *all*-native build and never for mixing.
+_ALL_NATIVE = os.environ.get("SGLANG_HPU_DSV4_ALL_NATIVE", "0") == "1"
+# ``_ALL_NATIVE`` turns on several things at once: the probe-free mHC entry
+# points and ``hpu_hc_combine`` (which delete the ``is_hpu()`` graph breaks),
+# and ``_all_native_hc_stats``, which calls ``control_gemv_rrms``. Only the
+# last one fails - it hits the unbound ``hpu::input`` class in the draft's and
+# the serving path's graphs alike (STEP_LATENCY_NOTES.md 6.300, 6.307). The
+# stats path returns ``None`` to mean "use torch", so it can be switched off
+# on its own and the rest of the all-native build still applies.
+_ALL_NATIVE_STATS = os.environ.get("SGLANG_HPU_DSV4_ALL_NATIVE_STATS", "1") == "1"
+# Materialise the control operator's activation with a step marker before
+# calling it. Diagnostic only - it costs one captured sub-graph per layer.
+_ALL_NATIVE_FLUSH = os.environ.get("SGLANG_HPU_DSV4_ALL_NATIVE_FLUSH", "0") == "1"
+_CONTROL_RRMS_OP_NAME = "custom_deepseek_v41_control_gemv_rrms_bf16_gaudi2"
+_CONTROL_RRMS_OP: Optional[Callable] = None
+_CONTROL_RRMS_RESOLVED = False
+
+
+def _control_rrms_op() -> Optional[Callable]:
+    """The native control-projection + rrms operator, or ``None``.
+
+    Resolving the operator walks ``torch.ops``, which cannot be done inside a
+    graph, so the all-native warm-up calls this once before the capture traces;
+    afterwards it is a global read.
+    """
+    global _CONTROL_RRMS_OP, _CONTROL_RRMS_RESOLVED
+    if not _CONTROL_RRMS_RESOLVED:
+        _CONTROL_RRMS_RESOLVED = True
+        from sglang.srt.hardware_backend.hpu import native
+
+        try:
+            native.load()
+        except Exception:
+            logger.info(
+                "the native Gaudi extension is unavailable; the mHC control keeps "
+                "the torch path"
+            )
+        else:
+            _CONTROL_RRMS_OP = getattr(
+                torch.ops.custom_op, _CONTROL_RRMS_OP_NAME, None
+            )
+            if _CONTROL_RRMS_OP is None:
+                logger.info(
+                    "the native Gaudi extension does not register %s; the mHC "
+                    "control keeps the torch path",
+                    _CONTROL_RRMS_OP_NAME,
+                )
+    return _CONTROL_RRMS_OP
+
+
+def _all_native_hc_stats(
+    x_flat: torch.Tensor,
+    hc_fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    hc_mult: int,
+    sinkhorn_iters: int,
+    rms_norm_eps: float,
+    hc_eps: float,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """``(pre, post, comb)`` from the native control+gate operators, or ``None``.
+
+    The guards mirror the operators' contracts and the parameters the reference
+    pins, so a configuration they do not cover keeps the torch path instead of
+    being served a wrong answer.
+    """
+    if not _ALL_NATIVE or not _ALL_NATIVE_STATS:
+        return None
+    control = _control_rrms_op()
+    gates_op = _mhc_gates_op()
+    if (
+        control is None
+        or gates_op is None
+        or x_flat.device.type != "hpu"
+        or x_flat.dtype != torch.bfloat16
+        or x_flat.shape[-1] != 20480
+        or hc_fn.shape != (24, 20480)
+        or hc_mult != 4
+        or sinkhorn_iters != 20
+        or hc_eps != 1e-6
+        or not 1 <= x_flat.shape[0] <= 2048
+    ):
+        return None
+    # Binding this argument's storage with a ``clone()`` was tried and only
+    # moved the failure to ``ValidateSyncInputTensors`` (6.300). The reason is
+    # that a clone is *also* lazy: it makes a new IR node, not storage. The
+    # only thing that materialises a lazy tensor is a step marker, so if the
+    # unbound ``hpu::input`` is this activation not yet being real, a flush
+    # immediately before the operator is what would prove it.
+    #
+    # Diagnostic: a flush per layer splits the capture into one more
+    # SingleHPUGraph each (6.309), which is expensive. It is here to test the
+    # cause, not to be served.
+    if _ALL_NATIVE_FLUSH:
+        from sglang.srt.hardware_backend.hpu.lazy import flush_lazy_graph
+
+        flush_lazy_graph("all-native-control")
+    parts = control(x_flat.contiguous(), hc_fn, rms_norm_eps)
+    projection, rrms = parts[:, :24], parts[:, 24:]
+    gates = gates_op(
+        projection.contiguous(),
+        rrms.contiguous(),
+        hc_scale.contiguous(),
+        hc_base.contiguous(),
+    )
+    return (
+        gates[:, :hc_mult],
+        gates[:, hc_mult : 2 * hc_mult],
+        gates[:, 2 * hc_mult :].reshape(-1, hc_mult, hc_mult),
     )
 
 
@@ -934,17 +1256,24 @@ class MqaAttentionBase(nn.Module):
                 else 0
             )
         )
-        freqs_cis = precompute_freqs_cis(
-            dim=self.qk_rope_head_dim,
-            seqlen=config.max_position_embeddings,
-            original_seq_len=original_seq_len,
-            base=self.rope_base,
-            factor=scaling.get("factor", 1.0),
-            beta_fast=scaling.get("beta_fast", 32),
-            beta_slow=scaling.get("beta_slow", 1),
-        )
-        self.register_buffer("freqs_cis", freqs_cis, persistent=False)
-        self.freqs_cis: torch.Tensor
+        if get_platform().is_hpu:
+            # Gaudi has no complex dtype, and the Gaudi attention path builds
+            # its own real-valued RoPE tables (``dsv4/math.rotary_table``), so
+            # the CUDA-oriented complex64 table is neither representable nor
+            # read here. Registering ``None`` keeps attribute access working.
+            self.register_buffer("freqs_cis", None, persistent=False)
+        else:
+            freqs_cis = precompute_freqs_cis(
+                dim=self.qk_rope_head_dim,
+                seqlen=config.max_position_embeddings,
+                original_seq_len=original_seq_len,
+                base=self.rope_base,
+                factor=scaling.get("factor", 1.0),
+                beta_fast=scaling.get("beta_fast", 32),
+                beta_slow=scaling.get("beta_slow", 1),
+            )
+            self.register_buffer("freqs_cis", freqs_cis, persistent=False)
+            self.freqs_cis: torch.Tensor
 
     @functools.cached_property
     def use_flashinfer_mxfp8_wo_b(self) -> bool:
@@ -2106,6 +2435,11 @@ class MQALayer(MqaAttentionBase):
             return x
 
         attn_backend = get_attn_backend()
+        if get_platform().is_hpu:
+            # The Gaudi path owns Q/KV projection, compression, selection and
+            # the MLA output projection in one layer hook; the CUDA-oriented
+            # preparation below never runs.
+            return attn_backend.forward_dsv41_layer(self, x, positions, forward_batch)
         if TYPE_CHECKING:
             assert isinstance(
                 attn_backend,
@@ -2759,6 +3093,42 @@ class DeepseekV4DecoderLayer(nn.Module):
                     )
                     self._hc_ffn_bf16_parts = split_bf16_hc_weight(self.hc_ffn_fn.data)
 
+    def prepare_mhc_control_weights(self):
+        """Materialise the mHC control weights once, outside any capture.
+
+        1Cat builds a persistent packed copy before the forward
+        (``deepseek_v41_program.py:608 prepare_mhc_control_weights``) and
+        validates it is FP32 [24, 20480]; this tree passed the parameter
+        straight to the operator with no preparation step at all. On the lazy
+        HPU frontend that is not the no-op it looks like: ``torch.empty``
+        returns storage materialised later (6.55-6.56), and the failure this
+        targets is an *unbound* input reaching the launch (6.371-6.374).
+
+        Opt-in via ``SGLANG_HPU_DSV4_PREPARE_HC_WEIGHTS``: the default
+        deployment keeps passing the parameter.
+        """
+        self._hc_attn_fn_packed = self._hc_ffn_fn_packed = None
+        if not _PREPARE_HC_WEIGHTS or not get_platform().is_hpu:
+            return
+        for name in ("hc_attn_fn", "hc_ffn_fn"):
+            weight = getattr(self, name, None)
+            if weight is None:
+                continue
+            data = weight.data
+            if data.dtype != torch.float32 or tuple(data.shape) != (24, 20480):
+                # 1Cat raises here; this tree declines to prepare instead, so a
+                # checkpoint outside the fused kernel's contract keeps working.
+                continue
+            setattr(self, f"_{name}_packed", data.contiguous())
+
+    def _packed_hc_fn(self, hc_fn: torch.Tensor) -> torch.Tensor:
+        """The prepared copy for *hc_fn*, or *hc_fn* when none was prepared."""
+        if hc_fn is getattr(self, "hc_attn_fn", None):
+            return getattr(self, "_hc_attn_fn_packed", None) or hc_fn
+        if hc_fn is getattr(self, "hc_ffn_fn", None):
+            return getattr(self, "_hc_ffn_fn_packed", None) or hc_fn
+        return hc_fn
+
     def hc_pre(
         self,
         x: torch.Tensor,
@@ -2822,6 +3192,34 @@ class DeepseekV4DecoderLayer(nn.Module):
                 **norm_kwargs,
             )
             return y, post, comb, norm is not None
+
+        if get_platform().is_hpu:
+            # Gaudi: the projection, the sinkhorn mixing and the collapse come
+            # from the ported Gaudi math; the CUDA paths below are TileLang /
+            # Triton kernels.  The input layernorm stays outside the kernel, so
+            # the caller applies it (``norm_fused`` is False).
+            from sglang.srt.hardware_backend.hpu.dsv4.math import hc_pre as gaudi_hc_pre
+
+            y, _pre, post, comb = gaudi_hc_pre(
+                x,
+                None,
+                hc_fn,
+                hc_scale,
+                hc_base,
+                eps=self.rms_norm_eps,
+                hc_eps=self.hc_eps,
+                iterations=self.hc_sinkhorn_iters,
+                # The prepared copy when post_load_weights made one, else the
+                # parameter itself (the long-standing behaviour). 1Cat passes a
+                # persistent packed weight built in prepare_mhc_control_weights
+                # rather than the parameter; see prepare_mhc_control_weights
+                # below and STEP_LATENCY_NOTES.md 6.375.
+                packed_fn=self._packed_hc_fn(hc_fn),
+                prefill=(
+                    forward_batch is not None and forward_batch.forward_mode.is_extend()
+                ),
+            )
+            return y, post, comb, False
 
         if envs.SGLANG_OPT_USE_FLASHINFER_MHC.get():
             y, post, comb = _flashinfer_hc_pre(
@@ -2905,8 +3303,6 @@ class DeepseekV4DecoderLayer(nn.Module):
             self.hc_sinkhorn_iters,
             self.hc_eps,
         )
-        from sglang.kernels.ops.layernorm.mhc import hc_combine
-
         # y is the post-norm activation fed into the MoE. Allocate it in the
         # symmetric memory pool so the downstream all-reduce uses the low-latency
         # NCCL symmetric path: the Triton inplace MoE runner writes the expert
@@ -2916,7 +3312,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         with use_symmetric_memory(
             get_parallel().tp_group, disabled=not is_allocation_symmetric()
         ):
-            y = hc_combine(x_flat, pre.squeeze(1), self.hc_mult, dtype)
+            y = _get_hc_combine()(x_flat, pre.squeeze(1), self.hc_mult, dtype)
         return y, post.squeeze(1), comb.squeeze(1), False
 
     def hc_post(
@@ -2945,6 +3341,11 @@ class DeepseekV4DecoderLayer(nn.Module):
 
         if _is_xpu:
             return _get_mhc_ops().mhc_post(x, residual, post, comb)
+
+        prefill_post = _get_hpu_prefill_mhc_post()
+        if prefill_post is not None and 6 < x.shape[0] <= 8192:
+            # Prefill rows only: decode rows stay in the traced expression the native decode graph captures.
+            return prefill_post(x.contiguous(), residual.contiguous(), post.contiguous(), comb.contiguous())
 
         if (
             _is_cuda
@@ -3200,8 +3601,6 @@ class DeepseekV4DecoderLayer(nn.Module):
         precomputed: Optional[tuple] = None,
         combined: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        from sglang.kernels.ops.layernorm.mhc import hc_combine
-
         quantize = quantized is not None
         x_flat = x.flatten(1)
         tiny = 0 < x.shape[0] <= 8
@@ -3269,7 +3668,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                 return hc_combine_norm(
                     x_flat, apply_pre, norm.weight, norm.variance_epsilon
                 )
-            return norm(hc_combine(x_flat, apply_pre, self.hc_mult, x.dtype))
+            return norm(_get_hc_combine()(x_flat, apply_pre, self.hc_mult, x.dtype))
 
         y = combine_and_norm()
         if stats_stream is not None and tiny:
@@ -3373,11 +3772,35 @@ class DeepseekV4DecoderLayer(nn.Module):
             # keeps the mixing and RMS reductions batch-invariant.
             mixes = hc_mix_stats(x_flat, hc_fn, self.rms_norm_eps).unsqueeze(1)
         else:
+            native = _all_native_hc_stats(
+                x_flat,
+                hc_fn,
+                hc_scale,
+                hc_base,
+                self.hc_mult,
+                self.hc_sinkhorn_iters,
+                self.rms_norm_eps,
+                self.hc_eps,
+            )
+            if native is not None:
+                return native
             x_flat = x_flat.float()
             rsqrt = torch.rsqrt(
                 x_flat.square().mean(-1, keepdim=True) + self.rms_norm_eps
             )
-            mixes = (F.linear(x_flat, hc_fn) * rsqrt).unsqueeze(1)
+            projection = F.linear(x_flat, hc_fn)
+            fused = _fused_hc_gates(
+                projection,
+                rsqrt,
+                hc_scale,
+                hc_base,
+                self.hc_mult,
+                self.hc_sinkhorn_iters,
+                self.hc_eps,
+            )
+            if fused is not None:
+                return fused
+            mixes = (projection * rsqrt).unsqueeze(1)
         pre, post, comb = _get_mhc_ops().hc_split_sinkhorn(
             mixes,
             hc_scale,
@@ -3618,13 +4041,18 @@ class DeepseekV4DecoderLayer(nn.Module):
         context = (
             use_mhc_post_fusion(attn_mhc) if attn_mhc is not None else nullcontext()
         )
+        if hpu_layer_tap.BUF is not None:
+            hpu_layer_tap.write(self.layer_id, 5, x)
         with context, self.self_attn.maybe_use_decode_attn_tp(forward_batch):
-            x = self.self_attn(
-                x=x,
-                positions=positions,
-                forward_batch=forward_batch,
-                x_quant=attn_quantized[0] if attn_quantized else None,
-            )
+            with hpu_dsv4_capture.section("sec_attention"):
+                x = self.self_attn(
+                    x=x,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    x_quant=attn_quantized[0] if attn_quantized else None,
+                )
+        if hpu_layer_tap.BUF is not None:
+            hpu_layer_tap.write(self.layer_id, 0, x)
         ffn_combined = None
         ffn_normalized = None
         if attn_mhc is not None:
@@ -3653,6 +4081,8 @@ class DeepseekV4DecoderLayer(nn.Module):
             )
 
         residual = hidden_states
+        if hpu_layer_tap.BUF is not None:
+            hpu_layer_tap.write(self.layer_id, 1, hidden_states)
         ffn_stats = partial(
             self._hc_mix_stats,
             hidden_states,
@@ -3669,6 +4099,8 @@ class DeepseekV4DecoderLayer(nn.Module):
             normalized=ffn_normalized,
             combined=ffn_combined,
         )
+        if hpu_layer_tap.BUF is not None:
+            hpu_layer_tap.write(self.layer_id, 2, x)
         mhc = None
         if (
             self.config.model_type == "deepseek_v41"
@@ -3713,9 +4145,12 @@ class DeepseekV4DecoderLayer(nn.Module):
             )
         context = use_mhc_post_fusion(mhc) if mhc is not None else nullcontext()
         with context:
-            x = self._run_moe_ffn_dp_sync(
-                x, forward_batch, input_ids=input_ids, input_ids_global=input_ids_global
-            )
+            with hpu_dsv4_capture.section("sec_moe"):
+                x = self._run_moe_ffn_dp_sync(
+                    x, forward_batch, input_ids=input_ids, input_ids_global=input_ids_global
+                )
+        if hpu_layer_tap.BUF is not None:
+            hpu_layer_tap.write(self.layer_id, 3, x)
         if mhc is not None:
             mhc.materialize_stats()
             ffn_pre, ffn_post, ffn_comb = mhc.pre, mhc.post, mhc.comb
@@ -3786,7 +4221,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         # all_reduce. tp_size==attn_dp_size required so the global buffer splits
         # evenly into per-rank chunks.
         _use_reduce_scatter = (
-            envs.SGLANG_DP_USE_REDUCE_SCATTER.get()
+            _DP_USE_REDUCE_SCATTER
             and _use_tp_moe_gather
             and not _use_reduce_scatterv
             and not should_use_dp_reduce_scatterv()
@@ -3851,19 +4286,53 @@ class DeepseekV4DecoderLayer(nn.Module):
         gathered_rows = (
             _every_row_routed(forward_batch, hidden_states.shape[0])
             if _use_cp and get_moe_a2a_backend().is_none()
-            else nullcontext()
+            else None
         )
-        with (
-            get_forward().scoped(mlp_reduce_scatter=mlp_reduce_scatter),
-            gathered_rows,
-        ):
-            hidden_states = self.mlp(
-                hidden_states,
-                forward_batch,
-                input_ids=input_ids,
-                input_ids_global=input_ids_global,
-                skip_shared_experts=_do_shared_local,
-            )
+        # Dynamo cannot wrap the routed-expert dispatch tuple that
+        # FusedMoE.run_moe_core builds -- it raises "IndexError: tuple index
+        # out of range" from variables/builder.py while converting it -- so
+        # the block stays opaque to any enclosing capture.  The shim is
+        # ``torch._dynamo.disable``, which is a pass-through whenever Dynamo
+        # is not tracing, so there is one call site for both regimes rather
+        # than a branch that has to agree with itself.
+        moe_call = functools.partial(
+            hpu_dsv4_capture.moe_forward,
+            self.mlp,
+            hidden_states,
+            forward_batch,
+            input_ids=input_ids,
+            input_ids_global=input_ids_global,
+            skip_shared_experts=_do_shared_local,
+        )
+        if mlp_reduce_scatter or gathered_rows is not None:
+            with (
+                get_forward().scoped(mlp_reduce_scatter=mlp_reduce_scatter),
+                gathered_rows if gathered_rows is not None else nullcontext(),
+            ):
+                hidden_states = moe_call()
+        else:
+            # No scope when it changes nothing: a collective inside a context manager is a graph break Dynamo cannot
+            # resume from, so the rest of the layer ran eagerly, one recipe a step for its per-step constants.
+            hidden_states = moe_call()
+        _log_path = envs.SGLANG_HPU_DSV4_DEBUG_LAYER_OUT.get()
+        if _log_path and hidden_states.shape[0] > 1 and forward_batch.positions is not None:
+            # The same record as the attention log (``dsv4/attention._log_layer_output``), for the MoE output.
+            import json as _json
+
+            _start = int(forward_batch.positions[0])
+            _backend = get_attn_backend()
+            _step = int(getattr(getattr(_backend, "_dsv41_state", None), "step_index", -1))
+            with open(_log_path, "a") as _handle:
+                for _position in (128, 169):
+                    _index = _position - _start
+                    if 0 <= _index < hidden_states.shape[0]:
+                        _stats = hidden_states[_index].detach().float()
+                        _handle.write(_json.dumps({
+                            "step": _step, "mode": "moe", "position": _position, "layer": int(self.layer_id),
+                            "sum": round(float(_stats.sum().item()), 6),
+                            "absmax": round(float(_stats.abs().max().item()), 6),
+                            "head": [round(float(v), 6) for v in _stats.flatten()[:4].tolist()],
+                        }) + "\n")
         if _use_cp and get_moe_a2a_backend().is_none():
             hidden_states = dsa_cp_reduce_scatter_hidden_states(hidden_states)
         elif _use_tp_moe_gather:
@@ -4092,10 +4561,9 @@ class DeepseekV4DecoderLayer(nn.Module):
             and getattr(self.mlp, "_shared_expert_tp1", False)
         )
         state.do_shared_local = do_shared_local
+        _run_shared_local = do_shared_local and local.shape[0] > 0
         state.shared_local = (
-            self.mlp._forward_shared_experts(local)
-            if (do_shared_local and local.shape[0] > 0)
-            else None
+            self.mlp._forward_shared_experts(local) if _run_shared_local else None
         )
         # Persistent grow-only scratch (keyed per ubatch) instead of a fresh
         # torch.empty each layer -> stops the allocator's `reserved` from
@@ -4378,6 +4846,300 @@ class DeepseekV4Model(nn.Module):
                 "set logprob_start_len to the prompt length"
             )
 
+    def _late_layer_tail_for_hoist(self, forward_batch: ForwardBatch):
+        """The tail the layer loop will use, read without running its check.
+
+        The engram hoist has to know whether the loop will re-slice the hash ids
+        at ``:4861``, and that happens exactly when a tail exists - so this reads
+        the same two conditions the loop reads at ``:4781-4788``.  It
+        deliberately does *not* call ``_check_late_layer_tail_readers``: that is
+        the loop's validation and it should run once, where it already does.
+
+        A tail is resolved *before* the loop, not created inside it, which is why
+        this can be answered up front at all.  The comment on the call site used
+        to say the tail was "a row-count-dependent decision this hoist does not
+        reproduce"; what it actually is, is a decision made before the loop that
+        the hoist can simply refuse to cross.
+        """
+        if (
+            self.late_layer_start is None
+            or not forward_batch.forward_mode.is_extend_without_speculative()
+        ):
+            return None
+        return get_attn_backend().tail_forward_metadata.late_layer_tail
+
+    def _ensure_device_engram(self, hasher, device) -> None:
+        """Bind the first stage's device engram producers once (each maps ~47 GiB of the checkpoint, ~90 s)."""
+        if getattr(self, "_hpu_device_engram", None) is not None:
+            return
+        from sglang.srt.hardware_backend.hpu import hpu_bridge
+
+        hpu_bridge.bind_device_engram_backend(get_parallel().tp_group.device_group)
+        from sglang.srt.hardware_backend.hpu.dsv4.prepared_load import (
+            DEFAULT_RAW_DIR,
+            RAW_DIR_ENV,
+        )
+
+        layout = self.engram_layout
+        owned = [layer for layer in layout.layer_ids if self.start_layer <= layer < self.end_layer]
+        primes = [layout.primes[layout.layer_ids.index(layer)] for layer in owned]
+        # The producer is built on stream 0 (its check), and launches there ordered by tensor events, so a forward
+        # on the overlap scheduler's stream can use it.
+        with torch.hpu.stream(torch.hpu.default_stream()):
+            self._hpu_device_engram = hpu_device_engram.DeviceEngram(
+                hasher,
+                owned,
+                primes,
+                # The attention ranks: under DP attention each card's requests take their engram rows whole.
+                get_parallel().attn_tp_rank,
+                get_parallel().attn_tp_size,
+                device,
+                os.environ.get(RAW_DIR_ENV, DEFAULT_RAW_DIR),
+            )
+        self._hpu_device_engram_layers = [layer - self.start_layer for layer in owned]
+        width = layout.n_heads * (layout.max_ngram_size - 1)
+        # One buffer a layer: rows of two layers in one storage were bound as one layer's argument plus an offset,
+        # and replays under device engram failed section validation (SERVING_PERFORMANCE.md).
+        self._hpu_engram_partial = [
+            torch.zeros((hpu_decode_pull.MAX_ROWS, width, layout.head_dim), dtype=torch.bfloat16, device=device)
+            for _ in owned
+        ]
+
+    def _device_engram_idle_rows(self, rows: int) -> Tuple[Optional[torch.Tensor], ...]:
+        """An idle DP rank's engram rows under device engram: the partial buffer's front rows, as an active rank's
+        step reads them, with no producer launch and no collective."""
+        self._ensure_device_engram(self.engram_hasher, self.embed_tokens.weight.device)
+        if rows > self._hpu_engram_partial[0].shape[0]:
+            raise RuntimeError(f"device engram: {rows} idle rows, buffer rows {self._hpu_engram_partial[0].shape[0]}")
+        slots_out: List[Optional[torch.Tensor]] = [None] * (self.end_layer - self.start_layer)
+        for index, layer_index in enumerate(self._hpu_device_engram_layers):
+            slots_out[layer_index] = self._hpu_engram_partial[index][:rows]
+        return tuple(slots_out)
+
+    def _device_engram_embeddings(
+        self, token: torch.Tensor, forward_batch: ForwardBatch, rows: int
+    ) -> Tuple[Optional[torch.Tensor], ...]:
+        """A device-pull step's engram rows: this rank's heads from the producers, as partial sums.
+
+        Under attention TP the step program reduces them across TP (``capture.engram_reduce_in_step``), so each
+        rank's rows sit in its own heads of a zero buffer. With one attention rank a card (one card, or DP attention)
+        the card runs every head's producer and the rows are whole.
+
+        ``rows`` is the step's row count: under DP attention a rank's batch is padded to the ranks' shared count, and
+        the rows past the batch's are discarded like an idle rank's.
+        """
+        if get_parallel().attn_tp_size > 1 and not hpu_dsv4_capture.engram_reduce_in_step(forward_batch):
+            raise RuntimeError("device engram under attention TP needs SGLANG_HPU_DSV41_ENGRAM_REDUCE_IN_STEP")
+        _, positions, slots, previous = forward_batch.engram_decode_host
+        count = slots.shape[0]
+        if rows < count or rows > self._hpu_engram_partial[0].shape[0] or token.numel() < count:
+            raise RuntimeError(
+                f"device engram: {count} batch rows in {rows}, {token.numel()} tokens, "
+                f"buffer rows {self._hpu_engram_partial[0].shape[0]}"
+            )
+        device_engram = self._hpu_device_engram
+        generations = forward_batch.engram_decode_generations
+        # One producer launch per row: each row's history is swapped into the device pair and saved back
+        # (``DeviceEngram.ensure_history``), and its rows land in that row of the partial buffer (492).
+        timing = os.environ.get("SGLANG_HPU_DSV41_PP_TIMING") == "4"
+        if timing:
+            start_event = torch.hpu.Event(enable_timing=True)
+            start_event.record()
+        # The producers launch on the bridge's stream and read the token the last replayed step graph wrote on its own
+        # stream: the replay orders the two both ways on the device (``hpu_fence_into`` / ``hpu_fence_from``).
+        for row in range(count):
+            generation = int(generations[row]) if generations else 0
+            device_engram.ensure_history(int(slots[row]), int(positions[row]), previous[row].tolist(), generation)
+            # The producers write this rank's heads of the row straight into the partial buffer (494).
+            device_engram.launch(
+                token[row : row + 1],
+                [self._hpu_engram_partial[index][row, first:last] for index, first, last in device_engram.heads],
+            )
+        if timing:
+            end_event = torch.hpu.Event(enable_timing=True)
+            end_event.record()
+            pending = self.__dict__.setdefault("_hpu_engram_timing", [])
+            pending.append((count, start_event, end_event))
+            if len(pending) >= 64:
+                end_event.synchronize()
+                by_rows: dict = {}
+                for rows_n, begin, end in pending:
+                    by_rows.setdefault(rows_n, []).append(begin.elapsed_time(end))
+                print(
+                    "[engram-timing] device ms per step: "
+                    + " ".join(f"rows={k}:{sum(v) / len(v):.2f}(n={len(v)})" for k, v in sorted(by_rows.items())),
+                    flush=True,
+                )
+                pending.clear()
+        slots_out: List[Optional[torch.Tensor]] = [None] * (self.end_layer - self.start_layer)
+        for index, layer_index in enumerate(self._hpu_device_engram_layers):
+            slots_out[layer_index] = self._hpu_engram_partial[index][:rows]
+        return tuple(slots_out)
+
+    def _precompute_engram_embeddings_host(
+        self, input_ids: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[Tuple[Optional[torch.Tensor], ...]]:
+        """Gaudi decode: every engram layer's rows without reading the device.
+
+        The host table path below reads the hash ids, the history, the tokens and
+        the positions back off the device -- each a pipeline drain, ~19 copies and
+        4-5 ms of a decode step on stage 0 (SERVING_PERFORMANCE.md 392).  The
+        scheduler already holds the step's tokens, positions and slots on the
+        host (``ForwardBatch.engram_decode_host``), so hash there as 1Cat does,
+        gather from the host shard, and upload every layer's rows in one copy
+        with one TP reduce.  None when that does not apply.
+        """
+        host = forward_batch.engram_decode_host
+        hasher = self.engram_hasher
+        if host is None or hasher.history_host is None or input_ids.device.type != "hpu":
+            return None
+        if bool((host[0] < 0).any()):
+            # The host does not hold this step's token yet (overlap scheduling); the generic path reads the device.
+            return None
+        tokens, positions, slots, previous = host
+        if hpu_decode_pull.device_enabled():
+            # Device steps advance only the device history; the host row is rebuilt from the request's tokens.
+            hasher.history_host[slots] = previous.to(hasher.history_host.dtype)
+            self._ensure_device_engram(hasher, input_ids.device)
+        from sglang.srt.hardware_backend.hpu import decode_slots as _decode_slots
+
+        if _ENGRAM_HOST_CHECKS[0] > 0 and _decode_slots.enabled():
+            # The first steps prove the host copies are the device's inputs.
+            _ENGRAM_HOST_CHECKS[0] -= 1
+            device_tokens = input_ids.cpu().to(torch.int64)
+            device_positions = forward_batch.positions.cpu().to(torch.int64)
+            device_slots = forward_batch.req_pool_indices.cpu().to(torch.int64)
+            differed = [
+                name
+                for name, host_side, device_side in (
+                    ("tokens", tokens, device_tokens),
+                    ("positions", positions, device_positions),
+                    ("slots", slots, device_slots),
+                )
+                if not torch.equal(host_side, device_side)
+            ]
+            if differed and bool((device_tokens == 0).all()):
+                # A warmup batch is the generator's dummy - every device token is 0 - while the host view still carries
+                # the request it was built from.  The check is about a real step's inputs, so a dummy is not a failure;
+                # it is skipped once, and said so (SERVING_PERFORMANCE.md 529).
+                logger.info(
+                    "engram host decode check skipped: the device batch is the warmup dummy (host tokens %s)",
+                    tokens.tolist()[:4],
+                )
+                differed = []
+            if differed:
+                # Name what differs and by how much: the check exists to prove the host copies are the device's
+                # inputs, and "they differ" alone costs a boot to interpret (SERVING_PERFORMANCE.md 528-529).
+                detail = "; ".join(
+                    f"{name}: host {host_side.tolist()} vs device {device_side.tolist()}"
+                    for name, host_side, device_side in (
+                        ("tokens", tokens, device_tokens),
+                        ("positions", positions, device_positions),
+                        ("slots", slots, device_slots),
+                    )
+                    if name in differed
+                )
+                raise RuntimeError(f"engram host decode inputs differ from the device batch ({detail})")
+        layers = [
+            (index, self.layers[i].engram)
+            for index, i in enumerate(range(self.start_layer, self.end_layer))
+            if self.layers[i].engram is not None
+        ]
+        rows = []
+        hash_ids = hasher.decode_hash_host(tokens, positions, slots, forward_batch.req_pool_indices)
+        for _, engram in layers:
+            values = engram.embed.host_rows(hash_ids[:, engram.layer_hash_index])
+            if values is None:
+                return None
+            rows.append(values)
+        slots_out: List[Optional[torch.Tensor]] = [None] * (self.end_layer - self.start_layer)
+        if rows:
+            stacked = torch.stack(rows).to(input_ids.device)
+            if get_parallel().tp_size > 1 and not hpu_dsv4_capture.engram_reduce_in_step(forward_batch):
+                from sglang.srt.distributed import tensor_model_parallel_all_reduce
+
+                stacked = tensor_model_parallel_all_reduce(stacked)
+            for (index, _), value in zip(layers, stacked.unbind(0)):
+                slots_out[index] = value
+        return tuple(slots_out)
+
+    def _precompute_engram_embeddings(
+        self, input_ids: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[Tuple[Optional[torch.Tensor], ...]]:
+        """Gather every engram layer's lookup before the layer loop.
+
+        The gather is host-bound on Gaudi: the V4.1 engram table is fp8 with
+        e8m0 block scales, Gaudi rejects that dtype and its gather, so
+        ``EngramEmbedding`` keeps the table in host memory and
+        ``_owned_rows_torch`` reads the hash ids back from the device.  That
+        device-to-host leg drains the Habana pipeline, and a census of one
+        compiled decode step puts it at 14.2 s of a 15.3 s step -- the whole
+        step, in one ``aten::_copy_from`` inside ``Engram_1.forward``.
+
+        Running it here instead costs one drain against an *idle* pipeline
+        rather than one in the middle of a step, and the ids come from host
+        token history anyway (``EngramHasher`` computes them on the host before
+        moving them to the device).  Returns a per-layer-slot tuple, or None
+        when the model has no engram layers **or when this batch cannot be
+        hoisted** - see the tail check below.
+        """
+        if self.engram_hasher is None:
+            return None
+        if forward_batch.forward_mode.is_idle():
+            return None
+        if forward_batch.forward_mode.is_decode():
+            hoisted = self._precompute_engram_embeddings_host(input_ids, forward_batch)
+            if hoisted is not None:
+                return hoisted
+        # Per-request cost probe.  Prefill latency is FLAT in prompt length (~600-800 ms fixed,
+        # SERVING_PERFORMANCE.md 280), so the fixed term has to be found; this hash runs on the host
+        # over the whole prompt and its history commit is a per-request device write.
+        # An extend with a late-layer tail cannot use one hoisted tuple: the loop
+        # re-slices the ids to the tail's rows at ``:4861``, so the layers after
+        # that point look up a different set of rows than the layers before it.
+        # Refusing here leaves those shapes on the inline path, which is correct
+        # and is what they did before.  Decode is unaffected: a tail only exists
+        # for ``is_extend_without_speculative``.
+        if (
+            forward_batch.forward_mode.is_extend()
+            and self._late_layer_tail_for_hoist(forward_batch) is not None
+        ):
+            return None
+        # Ask for host ids when the engram table itself is host-resident (Gaudi): the gather below
+        # then never has to pull them back off the device, which is what the lazy frontend refuses.
+        # Off HPU the hasher returns the device tensors it always did.
+        # Only under the lazy frontend: there the device round trip is what fails.  In eager the
+        # device path is correct and faster, and host tensors reaching a device op fail with
+        # "No backend type associated with device type cpu".
+        from sglang.srt.hardware_backend.hpu.lazy import lazy_mode_enabled
+
+        _host_ids = input_ids.device.type == "hpu" and lazy_mode_enabled()
+        hash_ids = self.engram_hasher(
+            input_ids, forward_batch, keep_host=_host_ids
+        )
+        # The in-loop gather passes this, so the hoist has to as well or the two
+        # paths differ for a context-parallel extend.
+        cp_extend = (
+            is_cp_active(forward_batch) and forward_batch.forward_mode.is_extend()
+        )
+        slots: List[Optional[torch.Tensor]] = []
+        for i in range(self.start_layer, self.end_layer):
+            engram = self.layers[i].engram
+            if engram is None:
+                slots.append(None)
+                continue
+            _emb = engram.embed(
+                hash_ids[:, engram.layer_hash_index],
+                forward_batch,
+                cp_all_tokens=cp_extend,
+            )
+            if _host_ids and _emb.device != input_ids.device:
+                # Gathered on the host; one upload per engram layer, in the hoist and
+                # therefore outside the layer loop.
+                _emb = _emb.to(input_ids.device)
+            slots.append(_emb)
+        return tuple(slots)
+
     def _forward_layers_hc_pre_from_prev(
         self,
         positions: torch.Tensor,
@@ -4387,13 +5149,53 @@ class DeepseekV4Model(nn.Module):
         input_ids_global: torch.Tensor,
         capture_dspark: bool,
         dspark_aux_hidden_states: List[torch.Tensor],
+        engram_embs: Optional[Tuple[Optional[torch.Tensor], ...]] = None,
+        prev_pre_in: Optional[torch.Tensor] = None,
+        layer_range: Optional[tuple] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[LateLayerTail]]:
-        assert self.pp_group.world_size == 1, "pre-mix hand-off across PP is not wired"
+        # The pipeline hand-off this body used to refuse is performed by the
+        # caller, not here: ``DeepseekV4Model.forward`` seeds ``hidden_states``
+        # from ``embed_tokens`` on the first stage and from
+        # ``pp_proxy_tensors["hidden_states"]`` on every later one, and returns
+        # a ``PPProxyTensors`` payload instead of logits when it is not the last
+        # stage.  The loop below is addressed by ``start_layer..end_layer``,
+        # which is the stage's own range, so it already runs exactly the layers
+        # this rank owns.  The assert predated that wiring and was the only
+        # thing standing between this topology and a served token
+        # (SERVING_PERFORMANCE.md 131-132).
+        #
+        # Two payloads do NOT cross a stage boundary, and both were checked
+        # rather than assumed:
+        #   * ``engram_embs`` - ``_precompute_engram_embeddings`` builds one
+        #     slot per layer in ``start_layer..end_layer`` from this stage's own
+        #     engram tables, and the loop indexes it by
+        #     ``i - self.start_layer``.  A stage without the table has no layer
+        #     to gather for, so there is nothing to send.
+        #   * ``LateLayerTail`` - derived per stage from that stage's own
+        #     ``ForwardBatch``, as section 132 recorded.
+        # ``dspark_aux_hidden_states`` is the one payload that would have to
+        # cross if the DSpark draft head and its target layers landed on
+        # different stages; that needs speculative decoding, which this topology
+        # does not enable, so it is refused explicitly rather than silently
+        # producing a truncated aux list.
+        if self.dspark_layers_to_capture is not None and self.pp_group.world_size > 1:
+            raise NotImplementedError(
+                "DSpark auxiliary hidden states are collected per stage and would "
+                "have to be gathered across the pipeline boundary; this topology "
+                "does not enable speculative decoding, so the path is unsupported "
+                "rather than wrong."
+            )
+        # ``engram_embs`` carries one already-gathered lookup per layer slot (None
+        # where the layer has no engram), computed outside this body.  It exists
+        # because the gather is host-bound on Gaudi -- see
+        # ``DeepseekV4Model._precompute_engram_embeddings`` -- and doing it in
+        # here costs a device-to-host read that drains the pipeline, which the
+        # census measures as the entire decode step.
         hash_ids = None
         cp_extend = (
             is_cp_active(forward_batch) and forward_batch.forward_mode.is_extend()
         )
-        if self.engram_hasher is not None:
+        if self.engram_hasher is not None and engram_embs is None:
             if cp_extend:
                 # n-gram hashing needs each token's predecessors: hash the whole prompt
                 total = int(forward_batch.attn_cp_metadata.total_seq_lens)
@@ -4424,11 +5226,22 @@ class DeepseekV4Model(nn.Module):
             attn_backend = get_attn_backend()
             tail = attn_backend.tail_forward_metadata.late_layer_tail
         saved_full = None
-        prev_pre = None
+        if prev_pre_in is None:
+            # The capture loops call this body with a fixed positional signature, so the pipeline
+            # boundary value is published on the model instead of being threaded through them.
+            prev_pre_in = getattr(self, "_pp_prev_pre", None)
+        prev_pre = prev_pre_in
         precomputed_attn = None
         combined_attn = None
         normalized_attn = None
-        for i in range(self.start_layer, self.end_layer):
+        # The layer loop runs plainly. It used to consult `dsv4/capture.py` once per step
+        # for a layer-graph decision and a drift dump; both are gone, so the decision and
+        # the dump are not made here at all rather than made and skipped.
+        # ``layer_range`` lets a caller run one *group* of layers per program, which is how 1Cat's
+        # CompiledStage is built: five groups of four, each its own compiled unit.  The default keeps the
+        # whole stage in one pass, so nothing changes until a caller passes it (SERVING_PERFORMANCE.md 327).
+        group_lo, group_hi = layer_range if layer_range is not None else (self.start_layer, self.end_layer)
+        for i in range(group_lo, group_hi):
             if tail is not None and i == self.late_layer_start:
                 combined_attn = None
                 normalized_attn = None
@@ -4440,7 +5253,12 @@ class DeepseekV4Model(nn.Module):
                     tail.rows(input_ids),
                     tail.rows(input_ids_global),
                 )
-                positions = tail.positions
+                extra = hidden_states.shape[0] - tail.positions.shape[0]
+                # A padded prefill chunk (``capture.prefill_pad_rows``) carries its pad rows into a contiguous tail;
+                # their positions are the stage's last ones.
+                positions = (
+                    torch.cat([tail.positions, positions[-extra:]]) if extra > 0 else tail.positions
+                )
                 if hash_ids is not None:
                     hash_ids = tail.rows(hash_ids)
             engram = self.layers[i].engram
@@ -4449,15 +5267,28 @@ class DeepseekV4Model(nn.Module):
                 combined_attn = None
                 normalized_attn = None
                 before_engram = hidden_states
-                hidden_states = engram(
-                    hidden_states,
-                    hash_ids[:, engram.layer_hash_index],
-                    forward_batch,
-                    cp_all_tokens=cp_extend,
-                )
+                if engram_embs is not None:
+                    # Decode: the gather already ran on the host, outside the
+                    # capture, so this body only consumes its result.
+                    hidden_states = engram(
+                        hidden_states,
+                        None,
+                        forward_batch,
+                        emb=engram_embs[i - self.start_layer],
+                    )
+                else:
+                    hidden_states = engram(
+                        hidden_states,
+                        hash_ids[:, engram.layer_hash_index],
+                        forward_batch,
+                        cp_all_tokens=cp_extend,
+                    )
                 if (
                     self.config.model_type == "deepseek_v41"
                     and self.config.vision_n_layers > 0
+                    # Image tokens enter through a prompt; a decode step's token is generated. In a multi-card step
+                    # this ran eagerly (the loop frame) and compiled a new recipe every step.
+                    and not forward_batch.forward_mode.is_decode()
                 ):
                     hidden_states = torch.where(
                         (input_ids == self.config.image_token_id)[:, None, None],
@@ -4490,7 +5321,7 @@ class DeepseekV4Model(nn.Module):
                             and forward_batch.forward_mode.is_extend_without_speculative()
                         )
                     )
-                    and i + 1 < self.end_layer
+                    and i + 1 < group_hi
                     and tail is None
                     and self.layers[i + 1].engram is None
                 )
@@ -4500,7 +5331,7 @@ class DeepseekV4Model(nn.Module):
                 next_norm = self.layers[i + 1].input_layernorm
             if (
                 self.config.model_type == "deepseek_v41"
-                and i + 1 < self.end_layer
+                and i + 1 < group_hi
                 and tail is None
                 and hidden_states.is_cuda
                 and get_platform().is_blackwell
@@ -4528,6 +5359,10 @@ class DeepseekV4Model(nn.Module):
                 ):
                     next_norm = norm
             with ctx:
+                # The layer runs its own forward. There used to be a per-layer capture
+                # here -- `compiled_layer_forward` behind a decode-only, opt-in flag -- and
+                # a timing around it. Both are gone; `flush_lazy_graph` below is what
+                # still keeps a single launch inside the bridge's argument-spec budget.
                 hidden_states, prev_pre = self.layers[i].forward_hc_pre_from_prev(
                     positions=positions,
                     hidden_states=hidden_states,
@@ -4542,10 +5377,20 @@ class DeepseekV4Model(nn.Module):
                     normalized_attn=normalized_attn,
                     next_combined=next_combined,
                 )
+            if hpu_layer_tap.BUF is not None:
+                hpu_layer_tap.write(i, 4, hidden_states)
             precomputed_attn = next_input[0] if next_input else None
             combined_attn, normalized_attn = (
                 next_combined[0] if next_combined else (None, None)
             )
+            # No per-layer flush.  It existed to keep a single launch inside the
+            # bridge's argument-spec budget, and it costs a device round trip
+            # forty times per decoded token - which is the host serialisation this
+            # goal is removing.  The capture/replay in
+            # ``hardware_backend/hpu/dsv4/capture.py`` bounds the graph instead, so
+            # the budget is met by replaying one step rather than by flushing every
+            # layer.  Whether the budget is still respected is measured, not
+            # assumed: the boot either replays or it fails loudly.
         if saved_full is not None:
             attn_backend.exit_late_layer_tail(saved_full, forward_batch)
             return hidden_states, prev_pre, tail
@@ -4677,12 +5522,50 @@ class DeepseekV4Model(nn.Module):
         input_embeds: Optional[torch.Tensor],
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
+        # Prefill is a FLAT ~600-800 ms per request (SERVING_PERFORMANCE.md 280) and the marks below
+        # only ever covered decode, so the fixed term has never been attributed.  Mark the extend
+        # path too when asked, without changing what a decode-only report prints.
+        _step_prof = hpu_dsv4_capture.report_enabled() and (
+            forward_batch.forward_mode.is_decode()
+            or (
+                os.environ.get("SGLANG_HPU_DSV4_EXTEND_PROFILE") == "1"
+                and forward_batch.forward_mode.is_extend()
+            )
+        )
+        _prof_t0 = time.perf_counter() if _step_prof else 0.0
+        pp_prev_pre = None
+        prefill_pad, real_rows = 0, 0
         if self.pp_group.is_first_rank:
-            if input_embeds is None:
-                hidden_states = self.embed_tokens(input_ids)
+            if input_embeds is None and hpu_dsv4_capture.embed_in_step(forward_batch, input_ids):
+                # The compiled decode step embeds the tokens itself (``capture._step_loop_body``), so the
+                # vocab-parallel embedding and its TP reduce run inside the captured graph instead of as ~17 eager
+                # ops ahead of it (SERVING_PERFORMANCE.md 403).
+                hidden_states = None
             else:
-                hidden_states = input_embeds
-            hidden_states = hidden_states.unsqueeze(1).repeat(1, self.hc_mult, 1)
+                if input_embeds is None:
+                    hidden_states = self.embed_tokens(input_ids)
+                else:
+                    # A supplied embedding is used as given unless it is not finite: a text prefill that arrived with
+                    # 192 of 193 rows holding uninitialised memory served a uniform distribution
+                    # (SERVING_PERFORMANCE.md 537), so the table this model already holds is the better answer.  The
+                    # check costs a host sync, so it is behind a flag until the producer is fixed.
+                    use_supplied = True
+                    if os.environ.get("SGLANG_HPU_VALIDATE_INPUT_EMBEDS") == "1":
+                        host = input_embeds.detach().to("cpu").float()
+                        finite = int(torch.isfinite(host).sum().item())
+                        absurd = float(host.abs().max().item()) > 1e3
+                        if finite != host.numel() or absurd:
+                            logger.warning(
+                                "input_embeds looks wrong (%d of %d non-finite, absmax %.4g); "
+                                "computing the embedding from input_ids",
+                                host.numel() - finite, host.numel(), float(host.abs().max().item()),
+                            )
+                            use_supplied = False
+                        del host
+                    hidden_states = input_embeds if use_supplied else self.embed_tokens(input_ids)
+                hidden_states = hidden_states.unsqueeze(1).repeat(1, self.hc_mult, 1)
+            if _step_prof:
+                hpu_dsv4_capture.mark("embed", time.perf_counter() - _prof_t0)
         else:
             assert pp_proxy_tensors is not None
             hidden_states = pp_proxy_tensors["hidden_states"]
@@ -4691,18 +5574,33 @@ class DeepseekV4Model(nn.Module):
                 hidden_states = hidden_states.view(
                     hidden_states.shape[0], self.hc_mult, self.hidden_size
                 )
+            # The residual stream is not the whole hand-off.  Each layer's
+            # ``forward_hc_pre_from_prev`` also consumes the *previous* layer's
+            # pre-mix (``apply_pre=prev_pre``), and that tensor is not
+            # recoverable from ``hidden_states``.  Starting the stage with
+            # ``prev_pre=None`` silently skips the mix for the stage's first
+            # sublayer, which produces a plausible-looking but wrong logit
+            # distribution - measured as an immediate EOS at probability 1.
+            #
+            # It is the mHC mix statistic, not a hidden-state tensor: one
+            # (tokens, hc_mult) value per token, so it travels exactly as it is
+            # and must NOT be reshaped to the hidden width.  The residual stream
+            # above is the only 3D payload on this boundary.
+            pp_prev_pre = pp_proxy_tensors.tensors.get("prev_pre")
 
         if get_parallel().attn_dp_size > 1 and get_moe_a2a_backend().is_none():
+            # The DP buffers' device, not the ids': an idle rank's batch carries empty ids on the host.
+            device = get_dp_device()
             input_ids_global = torch.empty(
                 (get_global_dp_buffer_len(), 1),
                 dtype=input_ids.dtype,
-                device=input_ids.device,
+                device=device,
             )
             # Token ids are replicated within an attention-TP group. Use replicate
             # gather here to avoid summing duplicated ids when attention_tp_size > 1.
             # Clone because the MAX_LEN gather may zero its local input in place.
             dp_gather_replicate(
-                input_ids_global, input_ids[:, None].clone(), forward_batch
+                input_ids_global, input_ids[:, None].to(device).clone(), forward_batch
             )
             input_ids_global = input_ids_global.squeeze(-1)
         else:
@@ -4745,15 +5643,286 @@ class DeepseekV4Model(nn.Module):
         tail = None
         if self.hc_pre_from_prev_sublayer:
             assert not run_tbo, "two-batch overlap is not wired for this hc scheme"
-            hidden_states, last_pre, tail = self._forward_layers_hc_pre_from_prev(
-                positions,
-                hidden_states,
-                forward_batch,
-                input_ids,
-                input_ids_global,
-                capture_dspark,
-                dspark_aux_hidden_states,
+            _prof_layers = time.perf_counter() if _step_prof else 0.0
+            # **The decode loop is compiled, with no alternative.** There used
+            # to be three selectable decode paths (a whole-step program, a
+            # lazy-mode HPU graph, and the plain loop) plus a fail-safe that
+            # dropped to the plain loop when a capture raised. The fail-safe is
+            # what let a capture bug degrade a deployment silently -- the notes
+            # record a flag combination that served the eager loop at 1.12 s of
+            # dispatch against the capture's 0.25 s while still answering
+            # coherently. A capture failure is now fatal, because a slow
+            # deployment that looks healthy is worse than one that stops.
+            #
+            # This is the fast path, measured: 0.49 s/token (2.0 tok/s) against
+            # the plain loop's 2.42 s/token, once GC_KERNEL_PATH stopped being a
+            # list and the HPU recipe cache could do its job. Without a recipe
+            # cache the same step recompiles TPC kernels and costs ~46 s, so the
+            # platform sets one by default -- see ``platforms/hpu.py``.
+            #
+            # Prefill keeps its row-count guard. That is not a mode: the capture
+            # is routed on the forward *mode* but the attention body inside it
+            # splits on the *row count* (``attention.py``: ``prefill_step =
+            # value.shape[0] > NATIVE_WORK_TOKENS``), so an extend at or under
+            # the threshold would trace the decode body and, being
+            # ``dynamic=True``, keep that graph for a later longer extend --
+            # ``synStatus 26`` on the native sparse-attention node. Short extends
+            # are real (the boot warmup is one), so they run the plain loop.
+            # The engram gather is host-bound, so a step does it here -- outside
+            # the capture and against an idle pipeline -- and the compiled body
+            # only consumes the result.  **Both modes hoist now.**  This used to
+            # say prefill kept it inline because "the late-layer tail can
+            # re-slice ``hash_ids`` part-way through the loop, which is a
+            # row-count-dependent decision this hoist does not reproduce".  The
+            # tail is resolved *before* the loop (``:4781-4788``), so it is a
+            # decision the hoist can read and refuse to cross; see
+            # ``_late_layer_tail_for_hoist``.  Hoisting the extend path is what
+            # took the gather's device-to-host leg out of the lazily-built layer
+            # loop, where the lazy frontend cannot sync at all (6.42, 6.45).
+            engram_embs = None
+            step_head_out = None
+            real_rows = positions.shape[0]
+            prefill_pad = hpu_dsv4_capture.prefill_pad_rows(forward_batch, real_rows)
+            # The boundary value is published on the model so a capture loop, which calls the layer
+            # body with a fixed positional signature, can still see it.  Bypassing the captures at
+            # pp_size > 1 cost 61x (SERVING_PERFORMANCE.md 265): every layer was dispatched from the
+            # host instead of replayed.
+            self._pp_prev_pre = pp_prev_pre
+            if forward_batch.forward_mode.is_decode():
+                # One branch per deployment and no fallback between them: AOT
+                # recipes, the lazy HPU graph, and the eager compiled step
+                # loop.  The compiled loop is refused under the lazy frontend
+                # (``compiled_step_available``), and the lazy-without-a-replay
+                # case is a refusal too - ``lazy_decode_probe`` raises unless a
+                # probe flag asks for the plain loop, because a slow deployment
+                # that looks healthy is the failure this tree already paid for
+                # once (see ``_require_isolated_captures``).
+                if forward_batch.is_extend_in_batch:
+                    # DP attention: another rank prefills this step, so the gathered buffer is sized by its prompt. A
+                    # step program would retrace per prompt length; it serves only all-decode steps' fixed shapes.
+                    layers_forward = self._forward_layers_hc_pre_from_prev
+                elif hpu_dsv4_capture.aot_step_configured():
+                    layers_forward = hpu_dsv4_capture.aot_step_loop(self)
+                elif hpu_dsv4_capture.step_hpu_graph_enabled():
+                    layers_forward = hpu_dsv4_capture.hpu_graph_step_loop(self)
+                elif hpu_dsv4_capture.compiled_step_available() and hpu_dsv4_capture._GROUP_SIZE > 0:
+                    # Five groups of four layers (1Cat's CompiledStage shape), chained by prev_pre_in.
+                    layers_forward = hpu_dsv4_capture.compiled_group_loop(
+                        self,
+                        self.start_layer,
+                        self.end_layer,
+                        tail_start=self.late_layer_start,
+                    )
+                elif hpu_dsv4_capture.compiled_step_available():
+                    layers_forward = hpu_dsv4_capture.compiled_step_loop(self)
+                else:
+                    layers_forward = hpu_dsv4_capture.lazy_decode_probe(
+                        self, self._forward_layers_hc_pre_from_prev
+                    )
+                device_launch = hpu_decode_pull.device_launch()
+                pulled = None if device_launch else hpu_decode_pull.pull()
+                if device_launch or pulled is not None:
+                    # This step was launched before its input token reached the host (``dsv4/decode_pull.py``);
+                    # nothing has read the token yet - the embedding is inside the step program.
+                    if hidden_states is not None:
+                        raise RuntimeError("decode pull requires the tokens embedded inside the step program")
+                    token = (
+                        hpu_decode_pull.receive_token(input_ids.device)
+                        if device_launch
+                        else pulled
+                    )
+                    # The token buffer has a fixed number of rows; the batch's rows are its front (492).
+                    rows = forward_batch.batch_size
+                    if token.numel() < rows or input_ids.shape[0] < rows:
+                        raise RuntimeError(
+                            f"decode pull: {token.numel()} tokens for {rows} rows into {input_ids.shape[0]} inputs"
+                        )
+                    token = token.reshape(-1)[:rows]
+                    input_ids[:rows].copy_(token.to(input_ids.dtype))
+                    if input_ids_global is not input_ids:
+                        input_ids_global[:rows].copy_(token.to(input_ids_global.dtype))
+                    host = forward_batch.engram_decode_host
+                    if host is not None:
+                        # The history is positional (``_engram_decode_host``); only the token arrives here.
+                        _, positions_host, slots_host, previous = host
+                        forward_batch.engram_decode_host = (
+                            None if device_launch else pulled,
+                            positions_host,
+                            slots_host,
+                            previous,
+                        )
+                _prof_engram = time.perf_counter() if _step_prof else 0.0
+                if device_launch:
+                    engram_embs = self._device_engram_embeddings(token, forward_batch, input_ids.shape[0])
+                    from sglang.srt.hardware_backend.hpu.dsv4 import device_clock
+
+                    device_clock.mark("engram_done")
+                elif (
+                    hpu_device_engram.enabled()
+                    and forward_batch.engram_decode_host is not None
+                    and not forward_batch.is_extend_in_batch
+                ):
+                    # The step's input token is the previous step's output, still on the device: hashing it on the
+                    # host made every step wait for the last one to finish (~15 ms of idle card a token).
+                    self._ensure_device_engram(self.engram_hasher, input_ids.device)
+                    # The producer takes the token as I32.
+                    engram_embs = self._device_engram_embeddings(
+                        input_ids.to(torch.int32), forward_batch, input_ids.shape[0]
+                    )
+                elif (
+                    hpu_device_engram.enabled()
+                    and get_parallel().attn_dp_size > 1
+                    and not forward_batch.is_extend_in_batch
+                ):
+                    # A DP rank with no decode rows of its own (its dummy rows) while the others' rows come from their
+                    # producers: the generic lookup is a DP collective the active ranks no longer join, and entered
+                    # alone it paired with their MoE exchanges and garbled every decode. Its rows are discarded.
+                    engram_embs = self._device_engram_idle_rows(input_ids.shape[0])
+                else:
+                    if hpu_device_engram.enabled() and forward_batch.engram_decode_host is not None:
+                        # Another DP rank prefills: every rank takes the DP lookup this step. Device steps advanced
+                        # only the producers' history, so the hasher's rows are restored from the host's.
+                        _, _, _slots, _previous = forward_batch.engram_decode_host
+                        _hasher = self.engram_hasher
+                        _hasher.history[_slots.to(_hasher.history.device)] = _previous.to(
+                            _hasher.history.device, _hasher.history.dtype
+                        )
+                        if _hasher.history_host is not None:
+                            _hasher.history_host[_slots] = _previous.to(_hasher.history_host.dtype)
+                    engram_embs = self._precompute_engram_embeddings(
+                        input_ids, forward_batch
+                    )
+                if _step_prof:
+                    hpu_dsv4_capture.mark(
+                        "engram_precompute", time.perf_counter() - _prof_engram
+                    )
+            elif forward_batch.forward_mode.is_target_verify() and hpu_dsv4_capture.compiled_step_available():
+                # A verify's rows are one request's NATIVE_WORK_TOKENS or fewer, the attention's native short path:
+                # the decode step program serves it as one more fixed shape (the eager loop cost 4.4 s a verify).
+                layers_forward = hpu_dsv4_capture.compiled_step_loop(self)
+            elif prefill_pad and hpu_dsv4_capture.prefill_graph_enabled():
+                layers_forward = hpu_dsv4_capture.compiled_prefill_loop(self)
+            elif hpu_dsv4_capture.prefill_graph_eligible(
+                hidden_states.shape[0]
+            ) and not hpu_dsv4_capture.prefill_static():
+                layers_forward = hpu_dsv4_capture.compiled_prefill_loop(self)
+            else:
+                # A static prefill program serves only the padded buckets; anything longer runs the eager loop rather
+                # than compiling for its length (SERVING_PERFORMANCE.md 419).
+                layers_forward = self._forward_layers_hc_pre_from_prev
+            if hpu_dsv4_capture.expert_pool_active() and not (
+                forward_batch.forward_mode.is_decode() or forward_batch.forward_mode.is_target_verify()
+            ):
+                # A pooled prefill pages from Python inside the tile loop, which no prefill program can contain; the
+                # decode step program keeps the page-in in its routed-expert graph breaks (SERVING_PERFORMANCE.md 663).
+                layers_forward = self._forward_layers_hc_pre_from_prev
+            if not forward_batch.forward_mode.is_decode():
+                # The extend path hoists too.  The reason is not speed here - it
+                # is that the gather's device-to-host leg lands *inside* the
+                # lazily-built layer loop, and the lazy frontend cannot sync a
+                # graph in that state: it raises
+                # ``ValidateSyncInputTensors tensor_data is empty`` at
+                # ``engram.py:903``, which is what stopped the lazy boot
+                # (``STEP_LATENCY_NOTES.md`` 6.42, 6.45).  Hoisting moves the
+                # drain out of the region; it does not remove it.
+                #
+                # ``_precompute_engram_embeddings`` returns None for the shapes
+                # it cannot hoist - an extend with a late-layer tail, whose ids
+                # are re-sliced part-way through the loop - so those keep the
+                # inline path's arithmetic exactly as it was.
+                engram_embs = self._precompute_engram_embeddings(
+                    input_ids, forward_batch
+                )
+            if prefill_pad and prefill_pad > real_rows:
+                # One recipe for every chunk (``capture.prefill_pad_rows``): the pad rows sit at the next position,
+                # whose cache rows, SWA ring entry and compressor state the first decode step rewrites before reading,
+                # and they repeat the last token; the last stage keeps only the real rows.
+                extra = prefill_pad - real_rows
+                next_position = int(forward_batch.seq_lens_cpu[0])
+                positions = torch.cat([positions, positions.new_full((extra,), next_position)])
+                padded_ids = torch.cat([input_ids, input_ids[-1:].expand(extra)])
+                if input_ids_global is input_ids:
+                    input_ids_global = padded_ids
+                else:
+                    input_ids_global = torch.cat(
+                        [input_ids_global, input_ids_global[-1:].expand(extra)]
+                    )
+                input_ids = padded_ids
+                if hidden_states.shape[0] == real_rows:
+                    hidden_states = torch.cat(
+                        [hidden_states, hidden_states.new_zeros((extra, *hidden_states.shape[1:]))]
+                    )
+                if engram_embs is not None:
+                    engram_embs = tuple(
+                        None
+                        if rows is None
+                        else torch.cat([rows, rows.new_zeros((extra, *rows.shape[1:]))])
+                        for rows in engram_embs
+                    )
+            # The layer body reads platform facts through ``get_platform()``,
+            # and a fact is a graph break the first time it is read (see
+            # ``warm_platform_facts``).  Reading them here, once per step and
+            # outside the compiled program, keeps them out of the capture.
+            hpu_dsv4_capture.warm_platform_facts()
+            hpu_dsv4_capture.resolve_fused_dispatch(self)
+            if input_ids.device.type == "hpu" and hpu_dsv4_router.enabled():
+                # The native router's operators, resolved before the capture for the same reason.
+                hpu_dsv4_router.warm()
+            if hpu_layer_tap.enabled():
+                # Diagnostic: each stage layer's sub-block output rows, at fixed addresses the step writes into.
+                hpu_layer_tap.alloc(self.end_layer - self.start_layer, self.start_layer, input_ids.device)
+            if _MHC_GATES_FUSED and input_ids.device.type == "hpu":
+                # Same reason one level down: the fused mHC gate operator is
+                # resolved through ``torch.ops``, which Dynamo cannot trace.
+                _mhc_gates_op()
+            if _ALL_NATIVE and input_ids.device.type == "hpu":
+                # The all-native mHC path resolves two operators through
+                # ``torch.ops``; both handles have to exist before the capture
+                # traces, for the same reason.
+                _control_rrms_op()
+                _mhc_gates_op()
+            # The MoE combine's all-reduce goes through an opaque op inside a
+            # capture, and that op takes the group's *name*; resolving it is a
+            # frame walk, so it happens here, outside the graph, exactly as
+            # ``warm_tp_group_name`` does for the attention reduce.  Both the
+            # decode and the eligible-prefill captures trace this block, so it
+            # is warmed unconditionally rather than behind the mode test that
+            # used to gate it.
+            from sglang.srt.distributed.communication_op import (
+                warm_moe_ep_group_name,
             )
+
+            warm_moe_ep_group_name()
+            # This is the call site the served step takes, whatever branch chose the callable (a stack report named it:
+            # forward:5913 <- _forward_layers_hc_pre_from_prev, SERVING_PERFORMANCE.md 557).  While a pooled layer runs
+            # the plain loop it may page: the page-in is host work in Python, not a node a graph must contain.
+            from sglang.srt.hardware_backend.hpu import moe as _hpu_moe
+
+            # Paging is host work in Python: a prefill pages in its tile loop, a decode step in the step program's
+            # routed-expert graph breaks (SERVING_PERFORMANCE.md 663).
+            _hpu_moe.set_paging_allowed(True)
+            _hpu_moe.set_decode_step(forward_batch.forward_mode.is_decode())
+            _hpu_moe.set_step_rows(forward_batch)
+            with hpu_dsv4_capture.padded_prefill(prefill_pad > 0, real_rows):
+                layers_out = layers_forward(
+                    positions,
+                    hidden_states,
+                    forward_batch,
+                    input_ids,
+                    input_ids_global,
+                    capture_dspark,
+                    dspark_aux_hidden_states,
+                    engram_embs,
+                )
+                hidden_states, last_pre, tail = layers_out[:3]
+                # The compiled step's greedy head, on the last stage (``dsv4/step_head.py``).
+                step_head_out = layers_out[3] if len(layers_out) > 3 else None
+            _hpu_moe.set_paging_allowed(False)
+            if hpu_layer_tap.BUF is not None and forward_batch.forward_mode.is_extend():
+                hpu_layer_tap.save_prefill(input_ids)
+            if _step_prof:
+                hpu_dsv4_capture.mark("layers", time.perf_counter() - _prof_layers)
+                hpu_dsv4_capture.mark("pre_layers", _prof_layers - _prof_t0)
         elif run_tbo:
             # Two-batch-overlap prefill (EP / mori). Cross-layer mHC fusion is
             # disabled here (each layer self-contained), so no trailing hc_post.
@@ -4793,28 +5962,58 @@ class DeepseekV4Model(nn.Module):
                     else:
                         completed = hidden_states
                     dspark_aux_hidden_states.append(completed.mean(dim=1))
+                # Lazy mode: launch this layer's graph before the next one adds
+                # to it, so no single launch overruns the argument-spec budget.
+                flush_lazy_graph()
             if use_fused and last_layer is not None:
                 hidden_states = last_layer.hc_post(
                     hidden_states, prev_residual, prev_post, prev_comb
                 )
 
         if not self.pp_group.is_last_rank:
-            # Flatten 3D mHC tensor for PP IPC.
-            return PPProxyTensors({"hidden_states": hidden_states.flatten(1)})
+            # Flatten the 3D mHC tensors for PP IPC.  ``last_pre`` travels with the
+            # residual stream because the next stage's first layer applies it
+            # (``apply_pre=prev_pre``); see the note in the preamble.
+            payload = {"hidden_states": hidden_states.flatten(1)}
+            if last_pre is not None:
+                # Already (tokens, hc_mult); only the residual is 3D.  Keep the
+                # shape it has rather than flattening a tensor that has no
+                # trailing width to flatten.
+                payload["prev_pre"] = (
+                    last_pre.flatten(1) if last_pre.dim() > 2 else last_pre
+                )
+            return PPProxyTensors(payload)
 
         pre_hc_head = hidden_states.flatten(1)
-
-        if self.hc_pre_from_prev_sublayer:
-            from sglang.kernels.ops.layernorm.mhc import hc_combine
-
-            hidden_states = hc_combine(
+        if step_head_out is not None:
+            # The step program already combined, normed and took the greedy ids; the causal LM decides whether
+            # the batch can use them (``step_head.serves``).
+            hidden_states, self._hpu_step_greedy_ids = step_head_out
+        elif self.hc_pre_from_prev_sublayer:
+            hidden_states = _get_hc_combine()(
                 pre_hc_head.float(), last_pre, self.hc_mult, hidden_states.dtype
             )
         else:
             hidden_states = self.hc_head(
                 hidden_states, self.hc_head_fn, self.hc_head_scale, self.hc_head_base
             )
-        hidden_states = self.norm(hidden_states)
+        # Finish the pending graph before the final norm's output cast.
+        #
+        # ``RMSNorm`` returns float32 and casts back to bfloat16, and on this
+        # backend that cast is a same-device ``.to(dtype)`` that reaches
+        # ``copy_hpu_lazy_D2D``.  If a lazy collective is in flight when it is
+        # enqueued the copy is *deferred* onto the accumulation pool
+        # (``ProcessGroupLazyHCCL::WorkLazy::wait`` -> ``StepMarker`` ->
+        # ``ExecuteAllCleanupTasks``) and later run with a destination whose
+        # ``Data`` has no storage - the launch ``ValidateSyncInputTensors``
+        # rejects.  A traced request names this line as the enqueue site
+        # (``dsv4/STEP_LATENCY_NOTES.md`` 6.69).
+        #
+        # Flushing here means the cast is enqueued against a finished graph
+        # rather than one in flight, so there is nothing to defer it into.
+        if step_head_out is None:
+            flush_lazy_graph("pre-final-norm")
+            hidden_states = self.norm(hidden_states)
 
         if tail is not None and not capture_dspark:
             # The logits processor indexes rows by the full extend layout.
@@ -4826,10 +6025,19 @@ class DeepseekV4Model(nn.Module):
                 tail=tail, rows=pre_hc_head, num_tokens=num_tokens
             )
 
+        if prefill_pad and prefill_pad > real_rows:
+            hidden_states = hidden_states[:real_rows]
+            pre_hc_head = pre_hc_head[:real_rows]
+
         if capture_dspark:
             return (hidden_states, pre_hc_head), dspark_aux_hidden_states
 
         return hidden_states, pre_hc_head
+
+
+#: the maximum magnitude at a few points of one forward - the capture 530/531 asked for rather than another guess.  A
+#: hidden state that is identical across positions is a constant, and a constant is what a perfectly uniform
+#: distribution looks like from the head's side.
 
 
 class DeepseekV4ForCausalLM(nn.Module):
@@ -4857,22 +6065,28 @@ class DeepseekV4ForCausalLM(nn.Module):
         self.wo_a_fp8 = wo_a_fp8_gemm_enabled(quant_config)
         self.determine_num_fused_shared_experts()
         self.vision = None
+        # Pipeline parallelism does not refuse vision: the tower is built on ONE stage (SERVING_PERFORMANCE.md 132, 211).
+        # Every rank would otherwise duplicate 100+ tensors per stage, which is why this guard existed - but pinning it to
+        # pp_rank 0 answers the same concern without forbidding the topology 1Cat runs.  CP and MoE A2A are still refused,
+        # because neither has been examined for this tower.
+        _pp = get_parallel().pp_group
+        _vision_stage = _pp.world_size == 1 or _pp.rank_in_group == 0
         if config.model_type == "deepseek_v41" and config.vision_n_layers > 0:
             if (
                 get_parallel().attn_cp_size != 1
-                or get_parallel().pp_group.world_size != 1
                 or not get_moe_a2a_backend().is_none()
             ):
                 raise ValueError(
-                    "V4.1 vision currently supports TP/EP/DP without CP, PP or MoE A2A"
+                    "V4.1 vision currently supports TP/EP/DP without CP or MoE A2A"
                 )
 
-            args = SimpleNamespace(**vars(config), dim=config.hidden_size)
-            self.vision = ViT(args)
-            self.aligner = Aligner(args)
-            self.image_start = nn.Parameter(torch.empty(config.hidden_size))
-            self.image_end = nn.Parameter(torch.empty(config.hidden_size))
-            self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
+        if _vision_stage:
+                args = SimpleNamespace(**vars(config), dim=config.hidden_size)
+                self.vision = ViT(args)
+                self.aligner = Aligner(args)
+                self.image_start = nn.Parameter(torch.empty(config.hidden_size))
+                self.image_end = nn.Parameter(torch.empty(config.hidden_size))
+                self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
         self.model = DeepseekV4Model(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
@@ -4893,6 +6107,17 @@ class DeepseekV4ForCausalLM(nn.Module):
         self.logits_processor = LogitsProcessor(config)
         self.capture_aux_hidden_states = False
         get_attn_tp_context().init_context(config.q_lora_rank, is_dsa=True)
+        if (
+            self.pp_group.is_last_rank
+            and isinstance(self.lm_head, ParallelLMHead)
+            and hpu_dsv4_step_head.head_in_step_enabled()
+        ):
+            self.model._hpu_step_head = hpu_dsv4_step_head.StepGreedyHead(
+                self.lm_head,
+                config.vocab_size,
+                get_parallel().tp_rank,
+                get_parallel().tp_size,
+            )
 
         self._routed_experts_weights_of_layer = LazyValue(
             lambda: {
@@ -4994,16 +6219,26 @@ class DeepseekV4ForCausalLM(nn.Module):
                 if plan is not None
                 else pixels.to(dtype)
             )
-            features = self.aligner(self.vision(patches, h, w), h, w)
+            vision_out = self.vision(patches, h, w)
+            features = self.aligner(vision_out, h, w)
             r = self.config.vision_downsample_ratio
             types = image_token_types((h + r - 1) // r, (w + r - 1) // r).to(device)
             span = torch.empty(
                 (len(types), self.config.hidden_size), device=device, dtype=dtype
             )
-            span[types == 0] = self.image_start
+            # A vector-valued assignment under a 1-D bool mask does not compile
+            # on Gaudi, so broadcast the row vectors with ``where`` instead
+            # (identical semantics: every type marks a disjoint set of rows).
+            span = torch.where(
+                (types == 0).unsqueeze(-1), self.image_start.to(dtype), span
+            )
             span[types == 1] = features.to(dtype)
-            span[types == 2] = self.image_newline
-            span[types == 3] = self.image_end
+            span = torch.where(
+                (types == 2).unsqueeze(-1), self.image_newline.to(dtype), span
+            )
+            span = torch.where(
+                (types == 3).unsqueeze(-1), self.image_end.to(dtype), span
+            )
             spans.append(span)
         return spans
 
@@ -5099,17 +6334,62 @@ class DeepseekV4ForCausalLM(nn.Module):
                 input_ids >= MM_PAD_SHIFT_VALUE, self.config.image_token_id
             )
 
+        # Same condition as the inner ``_step_prof``: without it the marks are recorded for an
+        # extend but never reported, which is why round 9 produced no prefill breakdown at all.
+        _prof_causal = hpu_dsv4_capture.report_enabled() and (
+            forward_batch.forward_mode.is_decode()
+            or (
+                os.environ.get("SGLANG_HPU_DSV4_EXTEND_PROFILE") == "1"
+                and forward_batch.forward_mode.is_extend()
+            )
+        )
+        _prof_t0 = time.perf_counter() if _prof_causal else 0.0
+        if forward_batch.forward_mode.is_decode():
+            step_head = self.model.__dict__.get("_hpu_step_head")
+            if step_head is not None:
+                # The step head's sampling parameters and draw (``dsv4/step_head.py``).
+                step_head.stage(forward_batch.sampling_info, forward_batch.batch_size)
         with get_attn_tp_context().maybe_input_scattered(forward_batch):
             hidden_states = self.model.forward(
                 input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
             )
+        if _prof_causal:
+            hpu_dsv4_capture.mark("causal_model", time.perf_counter() - _prof_t0)
+        if envs.SGLANG_HPU_DSV41_SWA_STORE_AFTER_STEP.get() and forward_batch.forward_mode.is_decode():
+            # The step staged its SWA rows; one copy writes them to the row store (SERVING_PERFORMANCE.md 504).
+            get_attn_backend()._dsv41_state.commit_step_swa_rows()
         if not self.pp_group.is_last_rank:
+            if _prof_causal:
+                # The step report of a stage that returns its proxy here (it printed on the last stage only).
+                hpu_dsv4_capture.report_step()
             return hidden_states
 
         aux_hidden_states = None
         if self.capture_aux_hidden_states:
             hidden_states, aux_hidden_states = hidden_states
         hidden_states, pre_hc_head = hidden_states
+        step_greedy_ids = self.model.__dict__.pop("_hpu_step_greedy_ids", None)
+        if pp_proxy_tensors is not None and hpu_decode_pull.FLAG in pp_proxy_tensors.tensors:
+            # The first stage launches its next step from this token on the device (``dsv4/decode_pull.py``).
+            if step_greedy_ids is None:
+                raise RuntimeError("a device token was asked for, but the step produced no greedy ids")
+            hpu_decode_pull.send_token(step_greedy_ids, int(pp_proxy_tensors.tensors[hpu_decode_pull.FLAG].item()))
+        if hpu_dsv4_step_head.record_dir() and step_greedy_ids is not None and forward_batch.forward_mode.is_decode():
+            head = self.model.__dict__.get("_hpu_step_head")
+            if head is None:
+                raise RuntimeError("SGLANG_HPU_DSV41_LOGIT_RECORD needs the step head")
+            tensors = pp_proxy_tensors.tensors if pp_proxy_tensors is not None else {}
+            hpu_dsv4_step_head.record_step(
+                head, forward_batch, hidden_states, step_greedy_ids, tensors.get("hidden_states"), tensors.get("prev_pre")
+            )
+        if step_greedy_ids is not None and hpu_dsv4_step_head.serves(
+            forward_batch, self.logits_processor, self.capture_aux_hidden_states
+        ):
+            if _prof_causal:
+                hpu_dsv4_capture.report_step()
+            return LogitsProcessorOutput(
+                next_token_logits=None, greedy_token_ids=step_greedy_ids
+            )
 
         logits_metadata = forward_batch
         tail = None
@@ -5125,6 +6405,7 @@ class DeepseekV4ForCausalLM(nn.Module):
             logits_metadata.extend_seq_lens_cpu = tail.extend_seq_lens_cpu
             logits_metadata.extend_logprob_start_lens_cpu = tail.extend_seq_lens_cpu
 
+        _prof_head = time.perf_counter() if _prof_causal else 0.0
         output = self.logits_processor(
             input_ids,
             hidden_states,
@@ -5135,6 +6416,14 @@ class DeepseekV4ForCausalLM(nn.Module):
                 None if aux_hidden_states is not None else pre_hc_head
             ),
         )
+
+        if _prof_causal:
+            hpu_dsv4_capture.mark("logits_processor", time.perf_counter() - _prof_head)
+            # Print the phase breakdown here, at the outermost point that sees a
+            # whole step.  Every phase is marked from the model, so this is the
+            # only place the totals are complete; without it the marks
+            # accumulate and are never reported.
+            hpu_dsv4_capture.report_step()
         if tail is not None:
             output.hidden_states_token_indices = tail.token_indices
         return output
@@ -5213,6 +6502,7 @@ class DeepseekV4ForCausalLM(nn.Module):
             ):
                 self_attn.indexer.compressor.apply_ape_hotfix()
             layer.refresh_mhc_norm_weight_cache()
+            layer.prepare_mhc_control_weights()
 
     @staticmethod
     def remap_weight_name_to_dpsk_hf_format(
@@ -5295,7 +6585,12 @@ class DeepseekV4ForCausalLM(nn.Module):
         if self._mhc_prewarmed_at_load:
             return
         self._mhc_prewarmed_at_load = True
-        if _is_npu or _is_xpu or not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get():
+        if (
+            _is_npu
+            or _is_xpu
+            or get_platform().is_hpu
+            or not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get()
+        ):
             return
         layer = next(
             (m for m in self.model.layers if isinstance(m, DeepseekV4DecoderLayer)),
@@ -5423,7 +6718,12 @@ class DeepseekV4ForCausalLM(nn.Module):
         with concurrent.futures.ThreadPoolExecutor() as executor:
             futures = []
             weight_names = []
-            for name, loaded_weight in weights:
+            # Lazy mode only: a full checkpoint is tens of thousands of tensor
+            # ops; flushing every batch keeps each launch inside the bridge's
+            # 16-bit argument-spec budget (see hardware_backend/hpu/lazy.py).
+            for _lazy_counter, (name, loaded_weight) in enumerate(weights):
+                if _lazy_counter % 1024 == 0:
+                    flush_lazy_graph()
                 if (
                     self.wo_a_fp8
                     and name.endswith(".wo_a.weight")

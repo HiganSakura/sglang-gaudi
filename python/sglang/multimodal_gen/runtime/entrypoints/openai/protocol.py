@@ -20,7 +20,16 @@ class ImagePromptTokensDetails(BaseModel):
     cached_tokens: int = 0
 
 
+class ImageInputTokensDetails(BaseModel):
+    text_tokens: int = 0
+    image_tokens: int = 0
+
+
 class ImageUsage(BaseModel):
+    # OpenAI Images API usage (gpt-image): what an images gateway bills.
+    input_tokens: Optional[int] = None
+    output_tokens: Optional[int] = None
+    input_tokens_details: Optional[ImageInputTokensDetails] = None
     prompt_tokens: Optional[int] = None
     total_tokens: Optional[int] = None
     completion_tokens: Optional[int] = None
@@ -92,10 +101,19 @@ class VideoResponse(BaseModel):
     model: str = "sora-2"
     status: str = "queued"
     progress: int = 0
+    # Live detail while in_progress: the worker stage, its progress-bar step and total (0 at a
+    # stage start), and whether progress comes from a measured run of the same kind.
+    progress_stage: Optional[str] = None
+    progress_step: Optional[int] = None
+    progress_total: Optional[int] = None
+    progress_calibrated: Optional[bool] = None
     created_at: int = Field(default_factory=lambda: int(time.time()))
     size: str = ""
     seconds: str = "4"
-    quality: str = "standard"
+    # What the job renders: its quality level (lossless | extra-high | high) and its step skipping
+    # (spectrum | cache-dit | none).
+    quality: str = "lossless"
+    step_skipping: Optional[str] = None
     url: Optional[str] = None
     remixed_from_video_id: Optional[str] = None
     completed_at: Optional[int] = None
@@ -107,6 +125,9 @@ class VideoResponse(BaseModel):
     peak_memory_mb: Optional[float] = None
     inference_time_s: Optional[float] = None
     revised_prompt: Optional[str] = None
+    # What the server changed in the request so it could run it (e.g. reference images shrunk to fit).
+    notice: Optional[str] = None
+    adjustments: Optional[Dict[str, Any]] = None
     action: Optional[Dict[str, Any]] = None
 
 

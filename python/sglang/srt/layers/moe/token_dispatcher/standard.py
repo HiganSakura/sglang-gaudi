@@ -28,6 +28,7 @@ from sglang.srt.layers.moe.utils import (
     get_moe_runner_backend,
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
+from sglang.srt.hardware_backend.hpu.ep_window import consumes_global_expert_ids
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.common import (
     get_bool_env_var,
@@ -109,6 +110,12 @@ class StandardDispatcher(BaseDispatcher):
         # - mxfp4 dispatcher mapping is already global
         # - hpc_ops consumes global ids together with rank_ep / num_expert_total
         # - flashinfer_megamoe routes by global expert ID inside the mega kernel
+        # - gaudi mxfp4 consumes global ids together with a per-rank
+        #   experts_min/experts_max window (hardware_backend/hpu/ep_window.py)
+        #
+        # The Gaudi term also bypasses the _MASK_DP_PAD_MOE pad masking below.
+        # That is inert here: dp is pinned to 1 by the Gaudi V4.1 contract
+        # (arg_groups/deepseek_v4_hook.py), so is_dp_max_padding() is false.
         self.skip_local_expert_mapping = (
             backend.is_flashinfer_cutlass()
             or backend.is_flashinfer_cutedsl()
@@ -118,6 +125,7 @@ class StandardDispatcher(BaseDispatcher):
             or backend.is_hpc_ops()
             or backend.is_flashinfer_megamoe()
             or self.enable_flashinfer_mxfp4_moe
+            or consumes_global_expert_ids()
         )
         self.num_experts = moe_runner_config.num_experts
         self.num_local_experts = moe_runner_config.num_local_experts

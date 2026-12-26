@@ -20,7 +20,7 @@ from fastapi import (
     Request,
     UploadFile,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 from sglang.multimodal_gen.configs.sample.sampling_params import (
     DataType,
@@ -54,7 +54,19 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
+from sglang.multimodal_gen.runtime.utils.request_cancel import (
+    CANCELLED_MESSAGE,
+    clear_cancel_mark,
+    is_marked_cancelled,
+    mark_cancelled,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.utils.server_capacity import ServerCapacityError
+from sglang.multimodal_gen.runtime.utils.request_progress import (
+    ProgressCalibration,
+    ProgressTracker,
+    progress_endpoint,
+)
 from sglang.srt.observability.trace import extract_trace_headers
 
 logger = init_logger(__name__)
@@ -72,6 +84,92 @@ _VIDEO_EXTENSIONS = {
     ".webm",
 }
 _VIDEO_JOB_TASKS: dict[str, asyncio.Task[None]] = {}
+# Set by start_video_progress at server start; None in offline (non-HTTP) use.
+_VIDEO_PROGRESS: ProgressTracker | None = None
+
+
+def start_video_progress(server_args) -> asyncio.Task[None]:
+    """Receives worker progress for video jobs; calibration persists next to the outputs."""
+    global _VIDEO_PROGRESS
+    calibration_path = None
+    if server_args.output_path is not None:
+        os.makedirs(server_args.output_path, exist_ok=True)
+        calibration_path = os.path.join(server_args.output_path, ".progress_calibration.json")
+    _VIDEO_PROGRESS = ProgressTracker(ProgressCalibration(calibration_path))
+    return asyncio.create_task(
+        _VIDEO_PROGRESS.serve(
+            progress_endpoint(server_args.scheduler_port), _apply_video_progress
+        )
+    )
+
+
+async def _apply_video_progress(job_id: str, updates: Dict[str, Any]) -> None:
+    job = await VIDEO_STORE.get(job_id)
+    # A late event must not reopen a finished job.
+    if job is not None and job.get("status") in ("queued", "in_progress"):
+        await VIDEO_STORE.update_fields(job_id, updates)
+
+
+# ---- Admission: one running job (plus max_queued_video_jobs waiting); more are refused, not queued ----
+
+# Jobs in admission now (not in VIDEO_STORE yet): counted so two requests cannot both pass the check.
+_ADMITTING = 0
+_ADMIT_LOCK = asyncio.Lock()
+VIDEO_BUSY_RETRY_AFTER_S = 15
+VIDEO_LIST_MAX_LIMIT = 100
+
+
+async def active_video_jobs() -> int:
+    """Jobs the server holds: queued or running in VIDEO_STORE (videos and images run as videos)."""
+    jobs = await VIDEO_STORE.list_page()
+    return sum(1 for job in jobs if job.get("status") in ("queued", "in_progress"))
+
+
+def video_capacity(server_args) -> int:
+    return 1 + max(0, server_args.max_queued_video_jobs)
+
+
+def video_busy_response(active: int, capacity: int) -> JSONResponse:
+    return JSONResponse(
+        status_code=429,
+        headers={"Retry-After": str(VIDEO_BUSY_RETRY_AFTER_S)},
+        content={
+            "error": {
+                "type": "server_busy",
+                "code": "server_busy",
+                "message": f"the server is busy: {active} job(s) running or waiting, it takes {capacity}; retry later",
+                "active_jobs": active,
+                "capacity": capacity,
+            }
+        },
+    )
+
+
+async def reserve_video_admission(server_args) -> JSONResponse | None:
+    """Reserves a place for a new job, or returns the 429 to answer (the server is full)."""
+    global _ADMITTING
+    capacity = video_capacity(server_args)
+    async with _ADMIT_LOCK:
+        active = await active_video_jobs() + _ADMITTING
+        if active >= capacity:
+            return video_busy_response(active, capacity)
+        _ADMITTING += 1
+    return None
+
+
+async def release_video_admission() -> None:
+    global _ADMITTING
+    async with _ADMIT_LOCK:
+        _ADMITTING = max(0, _ADMITTING - 1)
+
+
+def _video_progress_kind(req: VideoGenerationsRequest, sampling: SamplingParams) -> str:
+    """Requests whose stage timelines are alike: same model, step count, quality and step skipping."""
+    render = video_render_quality(sampling)
+    return (
+        f"{req.model}|steps={sampling.num_inference_steps}"
+        f"|quality={render['quality']}|skip={render['step_skipping']}"
+    )
 
 
 def _discard_video_job_task(job_id: str, task: asyncio.Task[None]) -> None:
@@ -347,9 +445,20 @@ def _video_job_from_sampling(
         "created_at": int(time.time()),
         "size": size_str,
         "seconds": str(seconds),
-        "quality": "standard",
+        **video_render_quality(sampling),
         "file_path": os.path.abspath(sampling.output_file_path()),
     }
+
+
+def video_render_quality(sampling: SamplingParams) -> Dict[str, str]:
+    """The quality a job is rendered at, as resolved (request plus server defaults)."""
+    if sampling.enable_spectrum:
+        skipping = "spectrum"
+    elif sampling.enable_cache_dit:
+        skipping = "cache-dit"
+    else:
+        skipping = "none"
+    return {"quality": sampling.quality, "step_skipping": skipping}
 
 
 async def _save_first_input_image(
@@ -374,6 +483,80 @@ async def _save_first_input_image(
     )
 
 
+async def admit_video_request(
+    server_args,
+    sampling_params: SamplingParams,
+    *,
+    trace_headers: Any,
+    diffusers_kwargs: Dict[str, Any] | None = None,
+) -> tuple[Req, list[Req] | None]:
+    """Build the scheduler Req and run the model's pre-queue admission.
+
+    Returns the Req and its per-output scheduler requests; a refused request has its model resources released.
+    """
+    batch: Req | None = None
+    try:
+        batch = prepare_request(
+            server_args=server_args,
+            sampling_params=sampling_params,
+            external_trace_header=trace_headers,
+        )
+        if diffusers_kwargs:
+            batch.extra["diffusers_kwargs"] = diffusers_kwargs
+            if "max_sequence_length" in diffusers_kwargs:
+                batch.max_sequence_length = diffusers_kwargs["max_sequence_length"]
+            if "flow_shift" in diffusers_kwargs:
+                batch.flow_shift = diffusers_kwargs["flow_shift"]
+        await asyncio.to_thread(sampling_params.prepare_video_request_for_queue, batch)
+        return batch, sampling_params.expand_video_request_outputs_for_queue(batch)
+    except BaseException:
+        if batch is not None:
+            try:
+                await asyncio.to_thread(sampling_params.cleanup_video_request, batch)
+            except Exception:
+                logger.warning(
+                    "Failed to clean up rejected video request resources",
+                    exc_info=True,
+                )
+        raise
+
+
+async def run_admitted_video_request(
+    batch: Req, scheduler_batches: list[Req] | None
+) -> tuple[list[str], Any, Dict[str, str]]:
+    """Generate an admitted request and validate its final files (removed when rejected).
+
+    Returns the output paths, the scheduler result and the model's final media fields.
+    """
+    from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
+
+    save_file_path_list, result = await process_generation_batch(
+        async_scheduler_client,
+        batch,
+        scheduler_batches=scheduler_batches,
+    )
+    try:
+        final_media_fields = await asyncio.to_thread(
+            batch.sampling_params.validate_video_final_outputs,
+            save_file_path_list,
+            batch,
+        )
+    except Exception:
+        for output_path in save_file_path_list:
+            try:
+                os.remove(output_path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                logger.warning(
+                    "Failed to remove rejected video output %s",
+                    output_path,
+                    exc_info=True,
+                )
+        raise
+    return save_file_path_list, result, final_media_fields
+
+
 async def _dispatch_job_async(
     job_id: str,
     batch: Req,
@@ -382,34 +565,11 @@ async def _dispatch_job_async(
     temp_dirs: list[str] | None = None,
     output_persistent: bool = True,
 ) -> None:
-    from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
-
     try:
-        save_file_path_list, result = await process_generation_batch(
-            async_scheduler_client,
-            batch,
-            scheduler_batches=scheduler_batches,
+        save_file_path_list, result, final_media_fields = (
+            await run_admitted_video_request(batch, scheduler_batches)
         )
         save_file_path = save_file_path_list[0]
-        try:
-            final_media_fields = await asyncio.to_thread(
-                batch.sampling_params.validate_video_final_outputs,
-                save_file_path_list,
-                batch,
-            )
-        except Exception:
-            for output_path in save_file_path_list:
-                try:
-                    os.remove(output_path)
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    logger.warning(
-                        "Failed to remove rejected video output %s",
-                        output_path,
-                        exc_info=True,
-                    )
-            raise
 
         cloud_url = await cloud_storage.upload_and_cleanup(save_file_path)
 
@@ -434,13 +594,25 @@ async def _dispatch_job_async(
         )
         update_fields.update(final_media_fields)
         await VIDEO_STORE.update_fields(job_id, update_fields)
+        if _VIDEO_PROGRESS is not None:
+            _VIDEO_PROGRESS.finish(job_id, succeeded=True)
     except Exception as e:
-        logger.exception("Video job %s failed", job_id)
+        if _VIDEO_PROGRESS is not None:
+            _VIDEO_PROGRESS.finish(job_id, succeeded=False)
+        cancelled = _job_marked_cancelled(job_id)
+        if cancelled:
+            logger.info("Video job %s cancelled: %s", job_id, e)
+        else:
+            logger.exception("Video job %s failed", job_id)
         await VIDEO_STORE.update_fields(
             job_id,
             {
                 "status": "failed",
-                "error": {"message": str(e)},
+                "error": (
+                    {"message": CANCELLED_MESSAGE, "code": "cancelled"}
+                    if cancelled
+                    else {"message": str(e)}
+                ),
                 "url": None,
                 "file_path": None,
                 "file_paths": None,
@@ -448,6 +620,8 @@ async def _dispatch_job_async(
             },
         )
     finally:
+        # A cancel that arrived after the last denoise step leaves a mark behind.
+        _job_marked_cancelled(job_id)
         try:
             await asyncio.to_thread(
                 batch.sampling_params.cleanup_video_request,
@@ -509,6 +683,11 @@ async def create_video(
     request_id = generate_request_id()
 
     server_args = get_global_server_args()
+    # Busy: refused before anything is saved or downloaded (checked again, atomically, at admission).
+    active = await active_video_jobs()
+    if active >= video_capacity(server_args):
+        logger.info("video refused: busy (%d active)", active)
+        return video_busy_response(active, video_capacity(server_args))
     task_type = server_args.pipeline_config.task_type
     is_multipart = "multipart/form-data" in content_type
     raw_form: Any = None
@@ -751,29 +930,20 @@ async def create_video(
             raise
         raise HTTPException(status_code=400, detail=str(e))
 
+    busy = await reserve_video_admission(server_args)
+    if busy is not None:
+        for td in temp_dirs:
+            shutil.rmtree(td, ignore_errors=True)
+        logger.info("video %s refused: busy", request_id)
+        return busy
     batch: Req | None = None
     scheduler_batches: list[Req] | None = None
     try:
-        # Build Req for scheduler.
-        trace_headers = extract_trace_headers(request.headers)
-        batch = prepare_request(
-            server_args=server_args,
-            sampling_params=sampling_params,
-            external_trace_header=trace_headers,
-        )
-        # Add diffusers_kwargs if provided.
-        if req.diffusers_kwargs:
-            batch.extra["diffusers_kwargs"] = req.diffusers_kwargs
-            if "max_sequence_length" in req.diffusers_kwargs:
-                batch.max_sequence_length = req.diffusers_kwargs["max_sequence_length"]
-            if "flow_shift" in req.diffusers_kwargs:
-                batch.flow_shift = req.diffusers_kwargs["flow_shift"]
-        await asyncio.to_thread(
-            sampling_params.prepare_video_request_for_queue,
-            batch,
-        )
-        scheduler_batches = sampling_params.expand_video_request_outputs_for_queue(
-            batch
+        batch, scheduler_batches = await admit_video_request(
+            server_args,
+            sampling_params,
+            trace_headers=extract_trace_headers(request.headers),
+            diffusers_kwargs=req.diffusers_kwargs,
         )
         job = _video_job_from_sampling(
             request_id,
@@ -785,6 +955,10 @@ async def create_video(
             job["revised_prompt"] = req.prompt
         job.update(sampling_params.project_video_queued_job_fields(batch))
         await VIDEO_STORE.upsert(request_id, job)
+        if _VIDEO_PROGRESS is not None:
+            _VIDEO_PROGRESS.register(
+                request_id, _video_progress_kind(req, sampling_params)
+            )
     except Exception as e:
         if batch is not None:
             try:
@@ -796,9 +970,15 @@ async def create_video(
                 )
         for td in temp_dirs:
             shutil.rmtree(td, ignore_errors=True)
+        if isinstance(e, ServerCapacityError):
+            logger.info("video %s refused: %s", request_id, e)
+            return JSONResponse(status_code=413, content=e.to_response())
         if isinstance(e, (TypeError, ValueError)):
             raise HTTPException(status_code=400, detail=str(e)) from e
         raise
+    finally:
+        # Admitted (now in VIDEO_STORE) or refused: the reservation ends either way.
+        await release_video_admission()
 
     assert batch is not None
     # Enqueue the job asynchronously and return immediately
@@ -818,9 +998,12 @@ async def create_video(
 @router.get("", response_model=VideoListResponse)
 async def list_videos(
     after: Optional[str] = Query(None),
-    limit: Optional[int] = Query(None, ge=1, le=100),
+    limit: Optional[int] = Query(None),
     order: Optional[str] = Query("desc"),
 ):
+    # An out-of-range limit is a 400 naming the range, never an empty page.
+    if limit is not None and not 1 <= limit <= VIDEO_LIST_MAX_LIMIT:
+        raise HTTPException(status_code=400, detail=f"limit must be 1..{VIDEO_LIST_MAX_LIMIT}, got {limit}")
     jobs = await VIDEO_STORE.list_page(after=after, limit=limit, order=order)
     items = [VideoResponse(**job) for job in jobs]
     return VideoListResponse(data=items)
@@ -831,6 +1014,9 @@ async def retrieve_video(video_id: str = Path(...)):
     job = await VIDEO_STORE.get(video_id)
     if not job:
         raise HTTPException(status_code=404, detail="Video not found")
+    if job.get("status") == "in_progress" and _VIDEO_PROGRESS is not None:
+        # Recomputed per read: the bar moves between worker events.
+        job = {**job, **_VIDEO_PROGRESS.fields(video_id)}
     return VideoResponse(**job)
 
 
@@ -860,6 +1046,40 @@ def _select_video_variant_path(job: dict, variant: str | None) -> str | None:
     return job.get("file_path")
 
 
+def _job_marked_cancelled(job_id: str) -> bool:
+    """Whether the job was cancelled; clears the mark, as the job has ended."""
+    output_path = get_global_server_args().output_path
+    if output_path is None:
+        return False
+    cancelled = is_marked_cancelled(output_path, job_id)
+    clear_cancel_mark(output_path, job_id)
+    return cancelled
+
+
+@router.post("/{video_id}/cancel", response_model=VideoResponse)
+async def cancel_video(video_id: str = Path(...)):
+    """Stops a queued or running video at its next denoise step; it then ends failed with code "cancelled"."""
+    job = await VIDEO_STORE.get(video_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Video not found")
+    if job.get("status") not in ("queued", "in_progress"):
+        raise HTTPException(status_code=409, detail=f"Video is {job.get('status')}, not running")
+    output_path = get_global_server_args().output_path
+    if output_path is None:
+        raise HTTPException(status_code=501, detail="Cancelling needs the server's output path")
+    mark_cancelled(output_path, video_id)
+    return VideoResponse(**job)
+
+
+@router.get("/{video_id}/preview")
+async def video_preview(video_id: str = Path(...)):
+    """The latest live preview (JPEG) of a running video; 404 before the first one or once it finished."""
+    jpeg = _VIDEO_PROGRESS.preview(video_id) if _VIDEO_PROGRESS is not None else None
+    if jpeg is None:
+        raise HTTPException(status_code=404, detail="No live preview")
+    return Response(content=jpeg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
 @router.get("/{video_id}/content")
 async def download_video_content(
     video_id: str = Path(...), variant: Optional[str] = Query(None)
@@ -882,7 +1102,8 @@ async def download_video_content(
             status_code=404, detail=f"Video variant {variant} not found"
         )
 
-    media_type = "video/mp4"  # default variant
+    # A model may deliver a still (e.g. MiniMax H3 output_mode="still") as a PNG.
+    media_type = "image/png" if file_path.lower().endswith(".png") else "video/mp4"
     return FileResponse(
         path=file_path, media_type=media_type, filename=os.path.basename(file_path)
     )

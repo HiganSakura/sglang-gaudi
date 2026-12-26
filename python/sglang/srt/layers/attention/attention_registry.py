@@ -23,11 +23,12 @@ from sglang.srt.runtime_context import (
     get_platform,
     get_spec,
 )
-from sglang.srt.utils import get_device_capability, is_hip, is_musa, is_npu
+from sglang.srt.utils import get_device_capability, is_hip, is_hpu, is_musa, is_npu
 
 _is_musa = is_musa()
 _is_npu = is_npu()
 _is_hip = is_hip()
+_is_hpu = is_hpu()
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +166,15 @@ def _create_nsa_compat(runner):
 
 @register_attention_backend("dsv4")
 def create_dsv4_backend(runner):
+    if _is_hpu:
+        # DeepSeek-V4.1 on Gaudi. The backend fails closed when the optional
+        # flashinfer_gaudi package is missing; it never falls through to the
+        # CUDA TRT-LLM path below.
+        from sglang.srt.hardware_backend.hpu.attention.dsv4_backend import (
+            DeepseekV4HpuAttnBackend,
+        )
+
+        return DeepseekV4HpuAttnBackend(runner)
     if _is_npu:
         from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
             DeepseekV4AscendAttnBackend,
@@ -201,6 +211,15 @@ def create_triton_backend(runner):
     from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 
     return TritonAttnBackend(runner)
+
+
+@register_attention_backend("hpu")
+def create_hpu_backend(runner):
+    from sglang.srt.hardware_backend.hpu.attention.paged_backend import (
+        HPUPagedAttnBackend,
+    )
+
+    return HPUPagedAttnBackend(runner)
 
 
 @register_attention_backend("torch_native")
@@ -457,9 +476,14 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
             from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
 
             if is_qwen_qsa(runner.model_config.hf_config):
-                from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
-                    QwenSparseAttnBackend,
-                )
+                if _is_hpu:
+                    from sglang.srt.hardware_backend.hpu.attention.qsa_backend import (
+                        HPUQwenSparseAttnBackend as QwenSparseAttnBackend,
+                    )
+                else:
+                    from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+                        QwenSparseAttnBackend,
+                    )
 
                 logger.info("Using QSA for sparse full-attention layers.")
                 full_attn_backend = QwenSparseAttnBackend(runner)

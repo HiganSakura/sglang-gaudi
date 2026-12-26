@@ -47,6 +47,7 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_gfx1250_supported,
     is_hip,
+    is_hpu,
     is_musa,
     is_xpu,
     offloader,
@@ -593,6 +594,13 @@ def dispatch_w8a8_block_fp8_linear(
     # Only Triton reads the block size at launch; DeepGEMM, the FlashInfer
     # groupwise kernels and CUTLASS take 128-wide K blocks only.
     if weight_block_size is not None and weight_block_size[1] != 128:
+        if is_hpu():
+            # Gaudi has no Triton/CUTLASS kernel for arbitrary block widths.
+            from sglang.srt.hardware_backend.hpu.linear_fp8 import (
+                hpu_w8a8_block_fp8_linear,
+            )
+
+            return partial(hpu_w8a8_block_fp8_linear, act_scale_ue8m0=act_scale_ue8m0)
         return partial(triton_w8a8_block_fp8_linear, act_scale_ue8m0=act_scale_ue8m0)
 
     backend = get_fp8_gemm_runner_backend()
@@ -954,6 +962,12 @@ def _dispatch_auto_backend() -> Callable:
         return npu_w8a8_mxfp8_linear
     elif _is_xpu:
         return torch_w8a8_block_fp8_linear
+    elif is_hpu():
+        from sglang.srt.hardware_backend.hpu.linear_fp8 import (
+            hpu_w8a8_block_fp8_linear,
+        )
+
+        return hpu_w8a8_block_fp8_linear
     else:
         return triton_w8a8_block_fp8_linear
 

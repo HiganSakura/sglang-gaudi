@@ -13,6 +13,8 @@ from typing import Any, Callable
 
 import torch
 
+from sglang.multimodal_gen.runtime.utils.request_cancel import CANCELLED_MESSAGE, RequestCancelled
+
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
     MINIMAX_H3_ADALN_MODALITY_NUM,
 )
@@ -461,6 +463,8 @@ def minimax_h3_denoise_loop(
     audio_cond_noise_aug_for_inference: float = MINIMAX_H3_AUDIO_REF_COND_TIMESTEP,
     attn_metadata: AttentionMetadata | None = None,
     on_step: Callable[[int, torch.Tensor, torch.Tensor], None] | None = None,
+    on_video_estimate: Callable[[int, torch.Tensor], None] | None = None,
+    stop_requested: Callable[[int], bool] | None = None,
     step_profiler: Callable[[int], AbstractContextManager] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the full denoise loop; returns final (video_rows, audio_rows).
@@ -471,7 +475,11 @@ def minimax_h3_denoise_loop(
     update signal; MiniMax H3 only supports cfg-distilled checkpoints.
     ``model_forward`` is the native-stage hook for residency/BCG runners and
     receives the zero-based loop step; the default keeps this helper
-    independently testable with a plain callable.
+    independently testable with a plain callable. ``on_video_estimate`` gets
+    each step's clean-latent estimate of the target video rows (live preview);
+    it must not keep the tensor, which is reused by the next step.
+    ``stop_requested`` is asked before every step on every rank; True raises
+    ``RequestCancelled`` there.
     """
     if len(sigmas_video) != len(sigmas_audio):
         raise ValueError("video/audio sigma schedules must have equal length")
@@ -558,6 +566,8 @@ def minimax_h3_denoise_loop(
     video_denoised_scratch = torch.empty_like(video_rows[video_target_slice])
     audio_denoised_scratch = torch.empty_like(audio_rows[audio_target_slice])
     for step in range(num_steps):
+        if stop_requested is not None and stop_requested(step):
+            raise RequestCancelled(f"{CANCELLED_MESSAGE} before denoise step {step + 1}/{num_steps}")
         step_cm = step_profiler(step) if step_profiler is not None else nullcontext()
         with step_cm:
             s_v = sigmas_video[step]
@@ -612,6 +622,8 @@ def minimax_h3_denoise_loop(
                     one_minus_sigma_ratio=audio_one_minus_sigma_ratios[step],
                     denoised_scratch=audio_denoised_scratch,
                 )
+            if on_video_estimate is not None:
+                on_video_estimate(step, video_denoised_scratch)
             if on_step is not None:
                 on_step(step, video_rows, audio_rows)
 

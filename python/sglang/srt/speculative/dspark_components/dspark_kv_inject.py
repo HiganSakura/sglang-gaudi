@@ -12,6 +12,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
+from sglang.srt.utils import is_hpu
 
 
 class TargetHiddenKvInjector:
@@ -46,6 +47,12 @@ class TargetHiddenKvInjector:
     ) -> None:
         if target_hidden is None or target_hidden.numel() == 0:
             return
+        if is_hpu():
+            # The draft's Gaudi attention binds at its first forward, and this write comes before it: the write stores
+            # into the cache each stage's orchestrator owns.
+            backend = self.draft_model_runner.attn_backend
+            for stage in self.draft_model.stages:
+                backend.dsv41_attention(stage.self_attn)
         device = self.model_runner.device
         cache_loc = cache_loc.to(device=device, dtype=torch.int64, non_blocking=True)
         positions = positions.to(device=device, dtype=torch.int64, non_blocking=True)

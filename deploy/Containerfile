@@ -1,0 +1,42 @@
+# syntax=docker/dockerfile:1
+#
+# The serving image for DeepSeek-V4.1 Flash on Intel Gaudi.
+#
+# The base must be a Habana runtime image whose user-space libraries match the *driver* on the host: this box runs
+# habanalabs 1.24.1-482, so the base has to be a 1.24.1 image.  The tag is an ARG because the registry's tag list needs
+# credentials we do not have here (see deploy/README.md); pin it once you know it.
+ARG HABANA_BASE=vault.habana.ai/gaudi-docker/1.24.1/ubuntu22.04/habanalabs:1.24.1-482
+FROM ${HABANA_BASE}
+
+# Everything the model needs to find at run time.  PT_HPU_LAZY_MODE=0 because the port runs eager: the graphs are captured
+# by --disable-cuda-graph and the DSV4.1 shapes, not by lazy mode.
+ENV PYTHONPATH=/opt/sglang/python \
+    SGLANG_HPU_DSV4_NATIVE_LIBRARY_DIR=/opt/sglang/native \
+    PT_HPU_LAZY_MODE=0 \
+    GC_KERNEL_PATH=/usr/lib/habanalabs/libtpc_kernels.so \
+    PYTHONUNBUFFERED=1 \
+    DSV41_REPO=/opt/sglang \
+    DSV41_PROFILE=dsv41-1017-dp1
+
+# The Python package and the launcher are all the image carries; the checkpoint, the native library and the device come from
+# the host at run time (300 GB of weights do not belong in a layer).
+COPY python /opt/sglang/python
+COPY devtools/hpu /opt/sglang/devtools/hpu
+
+RUN chmod +x /opt/sglang/devtools/hpu/dsv41_serve.sh \
+    && mkdir -p /var/lib/dsv41/status /data/dsv41-hicache
+
+# The checkpoints and the KV disk tier are host paths, mounted at run time:
+#   --volume /data/DeepSeek-v4.1-Flash-1017:/data/DeepSeek-v4.1-Flash-1017:ro
+#   --volume /data/dsv41-1017/native/lib:/opt/sglang/native:ro
+#   --volume /data/dsv41-hicache:/data/dsv41-hicache
+VOLUME ["/data", "/var/lib/dsv41"]
+
+EXPOSE 30099
+
+# /health is slow on this model even when it serves, so the check allows for that rather than restarting a healthy server.
+HEALTHCHECK --interval=60s --timeout=20s --start-period=30m --retries=3 \
+    CMD curl -fsS http://127.0.0.1:30099/health || exit 1
+
+# Foreground: the container's process is launch_server itself, so its exit status is the container's.
+ENTRYPOINT ["/opt/sglang/devtools/hpu/dsv41_serve.sh", "--foreground"]

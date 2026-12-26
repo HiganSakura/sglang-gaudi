@@ -189,6 +189,20 @@ asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 
 _REQUEST_STATE_WAIT_TIMEOUT = envs.SGLANG_REQUEST_STATE_WAIT_TIMEOUT.get()
 
+# Phase-5 step profiler: when enabled, the tokenizer logs one line per response
+# so the detokenizer -> tokenizer receive, the batch-output handling and the
+# response build can be attributed, correlated with the other processes by rid
+# on the shared host monotonic clock. Disabled by default, where the only added
+# cost is a boolean test per phase and no clock is read.
+_STEP_PROFILE_ENABLED = os.environ.get("SGLANG_HPU_STEP_PROFILE", "0") == "1"
+
+# Filled by handle_loop at its two phase boundaries and read by the
+# _stream_one_response generator, which runs as a separate task. The rid is the
+# key because it is the only identifier the detokenizer output and the response
+# share; batch.forward_iter lives on ScheduleBatch in the scheduler process and
+# is not carried by these output objects.
+_STEP_PROFILE_BY_RID: Dict[str, Dict[str, Union[int, float]]] = {}
+
 logger = logging.getLogger(__name__)
 
 
@@ -1871,6 +1885,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     )
                 continue
 
+            if _STEP_PROFILE_ENABLED:
+                # The wait above released when _handle_batch_output published
+                # this request's output; the window up to out_dict_built_ns is
+                # the response build that the client waits on.
+                prof_event_wait_returned = time.perf_counter_ns()
+                prof_event_wait_cpu = time.process_time_ns()
+
             # Drain all pending outputs atomically.
             out_list = state.out_list
             state.out_list = []
@@ -1906,6 +1927,31 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     # Intermediate beam output; skip until finished.
                     continue
                 out = build_beam_search_out(out)
+
+            if _STEP_PROFILE_ENABLED:
+                prof_out_built = time.perf_counter_ns()
+                prof_info = _STEP_PROFILE_BY_RID.get(obj.rid)
+                logger.info(
+                    "STEP_PROFILE tokenizer rid=%s tok_recv_ns=%s handle_done_ns=%s "
+                    "event_wait_ns=%d out_built_ns=%d tok_recv_us=%.3f "
+                    "tok_recv_cpu_us=%.3f handle_us=%.3f handle_cpu_us=%.3f "
+                    "response_us=%.3f response_cpu_us=%.3f",
+                    obj.rid,
+                    prof_info.get("recv_done_ns", "-") if prof_info else "-",
+                    prof_info.get("handle_done_ns", "-") if prof_info else "-",
+                    prof_event_wait_returned,
+                    prof_out_built,
+                    prof_info.get("recv_us", 0.0) if prof_info else 0.0,
+                    prof_info.get("recv_cpu_us", 0.0) if prof_info else 0.0,
+                    prof_info.get("handle_us", 0.0) if prof_info else 0.0,
+                    prof_info.get("handle_cpu_us", 0.0) if prof_info else 0.0,
+                    (prof_out_built - prof_event_wait_returned) / 1e3,
+                    (time.process_time_ns() - prof_event_wait_cpu) / 1e3,
+                )
+                if finished:
+                    # Drop the per-rid stamps once the response stream is done so
+                    # the map cannot grow without bound.
+                    _STEP_PROFILE_BY_RID.pop(obj.rid, None)
 
             if finished:
                 # Record response sent time right before we log finished results and metrics.
@@ -2332,13 +2378,54 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     async def handle_loop(self):
         """The event loop that handles requests"""
         while True:
+            if _STEP_PROFILE_ENABLED:
+                prof_recv_start = time.perf_counter_ns()
+                prof_recv_cpu_start = time.process_time_ns()
             with self.soft_watchdog.disable():
                 recv_obj = await async_sock_recv(self.recv_from_detokenizer)
+            if _STEP_PROFILE_ENABLED:
+                # The receive is a blocking await, so its process time separates
+                # blocked waiting from the tokenizer's own CPU work. The stamp is
+                # published per rid for the response generator to pick up.
+                prof_recv_done = time.perf_counter_ns()
+                prof_recv_cpu_done = time.process_time_ns()
+                prof_recv_us = (prof_recv_done - prof_recv_start) / 1e3
+                prof_recv_cpu_us = (prof_recv_cpu_done - prof_recv_cpu_start) / 1e3
             if isinstance(
                 recv_obj,
                 (BatchStrOutput, BatchEmbeddingOutput, BatchTokenIDOutput),
             ):
+                prof_rids = (
+                    getattr(recv_obj, "rids", None) if _STEP_PROFILE_ENABLED else None
+                )
+                if prof_rids:
+                    for rid in prof_rids:
+                        # Skip rids this process is not tracking (for example the
+                        # health-check race), so the map cannot accumulate
+                        # entries no response will ever consume.
+                        if rid not in self.rid_to_state:
+                            continue
+                        _STEP_PROFILE_BY_RID[rid] = {
+                            "recv_done_ns": prof_recv_done,
+                            "recv_us": prof_recv_us,
+                            "recv_cpu_us": prof_recv_cpu_us,
+                        }
                 await self._handle_batch_output(recv_obj)
+                if prof_rids:
+                    # One clock read per batch, at the phase boundary; a
+                    # per-request read inside _handle_batch_output would be the
+                    # perturbation the profiler is meant to avoid.
+                    prof_handle_done = time.perf_counter_ns()
+                    prof_handle_us = (prof_handle_done - prof_recv_done) / 1e3
+                    prof_handle_cpu_us = (
+                        time.process_time_ns() - prof_recv_cpu_done
+                    ) / 1e3
+                    for rid in prof_rids:
+                        info = _STEP_PROFILE_BY_RID.get(rid)
+                        if info is not None:
+                            info["handle_done_ns"] = prof_handle_done
+                            info["handle_us"] = prof_handle_us
+                            info["handle_cpu_us"] = prof_handle_cpu_us
             else:
                 self._result_dispatcher(recv_obj)
             self.last_receive_tstamp = real_time()

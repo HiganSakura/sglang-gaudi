@@ -74,6 +74,16 @@ def _allocate_token_bitmask(vocab_size: int, batch_size: int) -> torch.Tensor:
     )
 
 
+def _apply_token_bitmask_torch(logits: torch.Tensor, vocab_mask: torch.Tensor) -> None:
+    """xgrammar's packed bitmask ([batch, ceil(vocab / 32)] int32, bit i of word w allows token 32 * w + i) applied
+    with plain torch ops, for devices without a bitmask kernel. Tokens past the mask (vocab padding) are disallowed."""
+    bits = torch.arange(32, dtype=torch.int32, device=vocab_mask.device)
+    allowed = ((vocab_mask.unsqueeze(-1) >> bits) & 1).flatten(1).to(torch.bool)
+    width = min(allowed.shape[1], logits.shape[-1])
+    logits[:, :width].masked_fill_(~allowed[: logits.shape[0], :width], float("-inf"))
+    logits[:, width:] = float("-inf")
+
+
 class XGrammarGrammar(BaseGrammarObject):
     def __init__(
         self,
@@ -132,6 +142,8 @@ class XGrammarGrammar(BaseGrammarObject):
                 apply_token_bitmask_inplace_cuda(logits, vocab_mask)
             else:
                 apply_token_bitmask_inplace_triton(logits, vocab_mask)
+        elif logits.device.type == "hpu":
+            _apply_token_bitmask_torch(logits, vocab_mask)
         elif logits.device.type == "npu":
             import sgl_kernel_npu  # noqa: F401
 
@@ -266,6 +278,8 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
                 apply_token_bitmask_inplace_cuda(logits, vocab_mask)
             else:
                 apply_token_bitmask_inplace_triton(logits, vocab_mask)
+        elif logits.device.type == "hpu":
+            _apply_token_bitmask_torch(logits, vocab_mask)
         elif logits.device.type == "npu":
             import sgl_kernel_npu  # noqa: F401
 

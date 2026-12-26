@@ -886,11 +886,12 @@ def fused_topk_torch_native(
         assert hidden_states.shape[0] == gating_output.shape[0], (
             f"Number of tokens mismatch, {hidden_states.shape=} vs {gating_output.shape=}"
         )
-        M, _ = hidden_states.shape
-        topk_weights = torch.empty(
-            M, topk, dtype=torch.float32, device=hidden_states.device
-        )
-        topk_ids = torch.empty(M, topk, dtype=torch.int32, device=hidden_states.device)
+        if renormalize and scoring_func == "softmax":
+            # The kept experts' softmax shares, renormalized, are a softmax over their own logits: the top-k of the
+            # logits (a softmax keeps their order and ties) and a k-wide softmax, not one over every expert (on
+            # Gaudi the 256-wide softmax's reductions were ~17 us a layer).
+            topk_logits, topk_ids = torch.topk(gating_output.float(), topk, dim=-1)
+            return topk_logits.softmax(dim=-1), topk_ids
         topk_weights = scoring_func_impl(gating_output.float())
         topk_weights, topk_ids = torch.topk(topk_weights, topk, dim=-1)
 
@@ -2572,9 +2573,6 @@ def select_experts(
                 apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
             )
     elif torch_native and custom_routing_function is None:
-        assert num_token_non_padded is None, (
-            "num_token_non_padded is not yet supported in fused_topk_native"
-        )
         assert expert_location_dispatch_info is None
         assert not apply_routed_scaling_factor_on_output, "Not implemented"
         topk_weights, topk_ids = fused_topk_native(
@@ -2585,6 +2583,24 @@ def select_experts(
             correction_bias=correction_bias,
             scoring_func=scoring_func,
         )
+        # fused_topk_native does not take the padded-token count, so the padded
+        # rows are filled here with the same values the other branches use - the
+        # ids to -1 and the weights to 0.
+        #
+        # Functionally, not through the in-place helpers: on HPU an in-place write
+        # into a lazily-built tensor leaves the following MLP's input without
+        # storage, which the bridge reports as "tensor_data is empty" naming
+        # .../mlp/hpu__input (STEP_LATENCY_NOTES.md 6.274-6.281).
+        if num_token_non_padded is not None:
+            _rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
+            _padded = _rows >= num_token_non_padded
+            _padded = _padded.unsqueeze(1) if topk_ids.dim() > 1 else _padded
+            topk_ids = torch.where(
+                _padded, torch.full_like(topk_ids, -1), topk_ids
+            )
+            topk_weights = torch.where(
+                _padded, torch.zeros_like(topk_weights), topk_weights
+            )
     elif custom_routing_function is None:
         if scoring_func not in ("sqrtsoftplus", "sigmoid"):
             assert not apply_routed_scaling_factor_on_output, "Not implemented"

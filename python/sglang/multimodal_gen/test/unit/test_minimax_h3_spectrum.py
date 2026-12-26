@@ -78,3 +78,71 @@ def test_h3_sampling_params_keep_explicit_history_size():
         spectrum_params={"history_size": 6},
     )
     assert params.spectrum_params.history_size == 6
+
+
+def test_h3_video_requests_declare_spectrum_fields():
+    fields = MiniMaxH3SamplingParams.video_request_extra_fields()
+    assert {"enable_spectrum", "spectrum_params"} <= fields
+
+
+@pytest.mark.parametrize("storage_dtype", [torch.float32, torch.bfloat16])
+def test_forecast_is_the_ridge_fit(storage_dtype):
+    """The weighted sum of the stored features equals evaluating the explicit ridge fit, over a wrapped window."""
+    from sglang.multimodal_gen.runtime.cache.spectrum import ChebyshevForecaster
+
+    torch.manual_seed(0)
+    steps = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 21]
+    features = {s: (torch.randn(16, 8) + 0.2 * s).to(storage_dtype) for s in steps}
+    forecaster = ChebyshevForecaster(
+        M=4, K=8, lam=0.1, num_steps=50, feature_shape=(16, 8), storage_dtype=storage_dtype
+    )
+    for s in steps:
+        forecaster.update(float(s), features[s])
+    kept = steps[-8:]
+    design = forecaster._build_design(forecaster._taus(torch.tensor(kept, dtype=torch.float64)))
+    h = torch.stack([features[s].double().flatten() for s in kept])
+    xtx = design.T @ design + 0.1 * torch.eye(design.shape[1], dtype=torch.float64)
+    coef = torch.linalg.solve(xtx, design.T @ h)
+    x_star = forecaster._build_design(forecaster._taus(torch.tensor([28.0], dtype=torch.float64)))
+    expected = (x_star @ coef).reshape(16, 8)
+    predicted = forecaster.predict(28.0)
+    assert predicted.dtype == storage_dtype
+    tolerance = 1e-5 if storage_dtype == torch.float32 else 1e-2
+    assert ((predicted.double() - expected).norm() / expected.norm()).item() < tolerance
+
+
+def test_server_spectrum_default_and_opt_outs(monkeypatch):
+    from types import SimpleNamespace
+
+    import sglang.multimodal_gen.runtime.server_args as server_args_mod
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.video_adapter import (
+        MiniMaxH3VideoModelAdapter,
+    )
+    from sglang.multimodal_gen.runtime.server_args import ServerArgs
+
+    def lowered(spectrum, **kwargs):
+        args = SimpleNamespace(minimax_h3_spectrum=spectrum)
+        args.minimax_h3_spectrum_params = lambda: ServerArgs.minimax_h3_spectrum_params(args)
+        monkeypatch.setattr(server_args_mod, "get_global_server_args", lambda: args)
+        MiniMaxH3VideoModelAdapter._apply_server_spectrum_default(kwargs)
+        return kwargs
+
+    on = {"warmup_steps": 11, "window_size": 5.0, "flex_window": 1.0}
+    assert lowered("11,5,1.0") == {"enable_spectrum": True, "spectrum_params": on}
+    # A request's own params refine the default schedule.
+    assert lowered("11,5,1.0", spectrum_params={"warmup_steps": 8})["spectrum_params"]["warmup_steps"] == 8
+    # Opt-outs: explicit enable_spectrum, a quality level, Cache-DiT; and no server default.
+    assert lowered("11,5,1.0", enable_spectrum=False) == {"enable_spectrum": False}
+    assert "enable_spectrum" not in lowered("11,5,1.0", quality="lossless")
+    assert "enable_spectrum" not in lowered("11,5,1.0", enable_cache_dit=True)
+    assert lowered(None) == {}
+    with pytest.raises(ValueError, match="WARMUP,WINDOW,FLEX"):
+        lowered("11,5")
+
+
+def test_sparse_attention_request_field():
+    assert "sparse_attention_dense_steps" in MiniMaxH3SamplingParams.video_request_extra_fields()
+    assert MiniMaxH3SamplingParams(prompt="cat", sparse_attention_dense_steps=11).sparse_attention_dense_steps == 11
+    for bad in (-1, True, 1.5):
+        with pytest.raises(ValueError, match="sparse_attention_dense_steps"):
+            MiniMaxH3SamplingParams(prompt="cat", sparse_attention_dense_steps=bad)

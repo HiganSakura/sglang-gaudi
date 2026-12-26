@@ -4,6 +4,7 @@ from sglang.srt.layers.attention.qsa.config import QSAProfile
 from sglang.srt.runtime_context import attention_backends, get_spec
 from sglang.srt.utils.common import (
     cpu_has_amx_support,
+    is_hpu,
     is_blackwell,
     is_cpu,
     is_hip,
@@ -111,6 +112,7 @@ class DraftBackendFactory:
             "ascend": self._create_ascend_decode_backend,
             "fa4": self._create_fa4_decode_backend,
             "dsv4": self._create_dsv4_decode_backend,
+            "hpu": self._create_hpu_decode_backend,
         }
 
         return self._create_backend(
@@ -143,6 +145,7 @@ class DraftBackendFactory:
             "ascend": self._create_ascend_prefill_backend,
             "fa4": self._create_fa4_prefill_backend,
             "dsv4": self._create_dsv4_prefill_backend,
+            "hpu": self._create_hpu_prefill_backend,
         }
         backend_name = (
             "decode_attention_backend"
@@ -174,14 +177,24 @@ class DraftBackendFactory:
         backend.prefill_attention_backend_str = "qsa"
         backend.decode_attention_backend_str = "qsa"
 
-    def _create_qwen_qsa_draft_extend_backend(self):
+    @staticmethod
+    def _qwen_qsa_backend_cls():
+        if is_hpu():
+            from sglang.srt.hardware_backend.hpu.attention.qsa_backend import (
+                HPUQwenSparseAttnBackend,
+            )
+
+            return HPUQwenSparseAttnBackend
         from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
             QwenSparseAttnBackend,
         )
 
+        return QwenSparseAttnBackend
+
+    def _create_qwen_qsa_draft_extend_backend(self):
         # The draft is full-attention only: give it a QSA backend of its own
         # instead of the hybrid wrapper whose linear side has no draft layers.
-        backend = QwenSparseAttnBackend(self.draft_model_runner)
+        backend = self._qwen_qsa_backend_cls()(self.draft_model_runner)
         self._stamp_qsa(backend)
         return backend
 
@@ -191,7 +204,10 @@ class DraftBackendFactory:
         )
 
         backend = QwenSparseMultiStepDraftBackend(
-            self.draft_model_runner, self.topk, self.speculative_num_steps
+            self.draft_model_runner,
+            self.topk,
+            self.speculative_num_steps,
+            backend_cls=self._qwen_qsa_backend_cls(),
         )
         self._stamp_qsa(backend)
         for child in backend.attn_backends:
@@ -479,6 +495,25 @@ class DraftBackendFactory:
             "triton",
             TritonAttnBackend(self.draft_model_runner, skip_prefill=False),
         )
+
+    def _create_hpu_decode_backend(self):
+        from sglang.srt.hardware_backend.hpu.attention.paged_backend import (
+            HPUMultiStepDraftBackend,
+        )
+
+        return (
+            "hpu",
+            HPUMultiStepDraftBackend(
+                self.draft_model_runner, self.topk, self.speculative_num_steps
+            ),
+        )
+
+    def _create_hpu_prefill_backend(self):
+        from sglang.srt.hardware_backend.hpu.attention.paged_backend import (
+            HPUPagedAttnBackend,
+        )
+
+        return ("hpu", HPUPagedAttnBackend(self.draft_model_runner))
 
     def _create_intel_amx_prefill_backend(self):
         from sglang.srt.layers.attention.intel_amx_backend import IntelAMXAttnBackend

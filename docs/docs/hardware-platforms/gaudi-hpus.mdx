@@ -1,0 +1,346 @@
+---
+title: "Intel Gaudi HPUs"
+metatags:
+    description: "Run SGLang on Intel Gaudi2 with the HPU backend (DeepSeek-V4.1 experimental)."
+---
+
+SGLang provides an in-tree HPU platform for Intel Gaudi2 accelerators. Generic
+models use the `torch_native` attention backend and collectives run over HCCL.
+DeepSeek-V4.1 runs on the native Gaudi2 kernels: the platform, argument
+validation, attention dispatch, launcher, and the single-request (C1) attention
+orchestration are in place. This page describes the supported contract, how to
+provide the native extension, and what is not supported.
+
+## Status
+
+| Area | State |
+| --- | --- |
+| Platform and device operations | Implemented (`hpu` device) |
+| HCCL distributed initialization | Implemented |
+| Generic model serving (`torch_native`) | Best effort |
+| DeepSeek-V4.1 argument validation | Implemented |
+| DeepSeek-V4.1 attention dispatch | Implemented |
+| DeepSeek-V4.1 native MLA/compressor/indexer kernels | Required (`hpu_dsv4_sparse_attn_pt2*.so`) |
+| DeepSeek-V4.1 C1 prefill/decode attention orchestration | Implemented |
+| DeepSeek-V4.1 batched CSA2, speculative decode, graph replay | Not implemented |
+
+<Warning>
+DeepSeek-V4.1 on Gaudi is experimental. The attention backend fails closed at
+startup unless the native Gaudi DeepSeek-V4.1 extension loads, and every
+unsupported serving profile raises instead of silently falling back to the CUDA
+backend. The implemented compute path is the single-request (C1) prefill and
+decode profile described below.
+</Warning>
+
+## DeepSeek-V4.1 serving deployment: TP2 x PP2 on four cards
+
+The deployment measured and maintained today runs DeepSeek-V4.1-Flash on four Gaudi2 cards as two pipeline stages
+(`--pp-size 2`) of two tensor-parallel ranks each (`--tp 2`), 20 layers a stage. Each stage replays a captured TP2
+native decode graph per decode shape, the first stage launches each decode step from the last stage's token on the
+device, and the engram rows are produced on the device. Its working log is
+`python/sglang/srt/hardware_backend/hpu/dsv4/SERVING_PERFORMANCE.md`.
+
+The launch arguments that define it:
+
+```bash
+python -m sglang.launch_server --model-path <DeepSeek-V4.1-Flash> \
+  --tp 2 --pp-size 2 --ep-size 1 --moe-a2a-backend none \
+  --context-length 1048576 --max-total-tokens 1048576 \
+  --max-prefill-tokens 2048 --chunked-prefill-size 8192 --swa-full-tokens-ratio 0.02 \
+  --mem-fraction-static 0.94 --max-running-requests 4 \
+  --warmups decode_rows --disable-cuda-graph
+```
+
+The switches that change decode throughput:
+
+| Variable | Effect |
+| --- | --- |
+| `SGLANG_HPU_PP_DECODE_PULL=1` | the first stage launches a step before its input token reaches the host |
+| `SGLANG_HPU_DSV41_DEVICE_ENGRAM=1` | engram rows produced on the device from the device token |
+| `SGLANG_HPU_PP_SINGLE_BATCH=1` | all running requests decode as one batch (needs `--pp-max-micro-batch-size` equal to `--max-running-requests`) |
+| `SGLANG_HPU_DSV41_DECODE_SEARCH_FLOOR=2048` | contexts under 2048 tokens decode on the boot-captured graphs, so no stream stalls on a capture before 2560 tokens (+0.3 ms a token) |
+| `SGLANG_HPU_DSV41_SWA_STORE_AFTER_STEP=1` | a decode step's SWA rows reach the prefix row store by one copy after the step instead of a whole-store copy inside it (four streams 116 -> 133 tok/s) |
+| `SGLANG_HPU_DSV41_SAMPLE_IN_STEP=1` | top-k / top-p / min-p sampling inside the decode step for requests with top-k at most 510 and no sampling seed (a sampled stream 19.4 -> 14.8 ms a token, four sampled streams 94.3 -> 128.3 tok/s); other requests use the stock sampler |
+| `SGLANG_HPU_DSV41_NATIVE_ROUTER_ROWS=4` | decode steps of up to four rows route through the native router and run the fused expert operator in one call (four streams 128.5 -> 140.0 tok/s on the split) |
+| `SGLANG_HPU_DSV41_NATIVE_RMS_NORM=1` | the layer norms through the native kernel, whose per-row reduction order does not depend on the step's row count (the compiled torch norm's does); with it, and the multi-row step's single q/kv projection, every concurrent output equals the request alone |
+| `SGLANG_HPU_DSV41_ENGRAM_SERVICE` | the engram tables from a running table service instead of a per-process copy (faster boot) |
+| `SGLANG_HPU_DSV41_RANK_CACHE` | per-rank weight caches written on first boot and read after (faster boot) |
+
+Measured on gaudi-host (greedy, 200-token prompts and outputs), with `SGLANG_HPU_PP_SINGLE_BATCH=1` and
+`--pp-max-micro-batch-size 4`:
+
+| Streams | Decode | With `SGLANG_HPU_DSV41_SWA_STORE_AFTER_STEP=1` and the 2048 floor |
+| --- | --- | --- |
+| 1 | 14.2-14.3 ms a token | 13.9 ms a token |
+| 2 | 88.5 tok/s in total | 96.3 tok/s in total |
+| 4 | 115.6 tok/s in total | 130.3 tok/s in total |
+
+Sampled requests (T 0.7, top-p 0.95, top-k 50) decode at 14.8 ms a token for one stream and 128.3 tok/s for four
+with `SGLANG_HPU_DSV41_SAMPLE_IN_STEP=1`; without it, 19.4 ms and 94.3 tok/s.
+
+Six running requests (`--max-running-requests 6 --pp-max-micro-batch-size 6`, plus
+`VLLM_HPU_DSV41_BATCH_DECODE=1` for the bridge's wider exchanges) reach 125.2 tok/s at six streams, with a ~1191 s
+cached boot. Without the single batch, two and four streams total 68.6 and 86.5 tok/s. The single batch makes the boot warmup
+capture a decode graph for every row count up to the running limit, so a cached boot takes ~686 s instead of
+~386 s.
+
+Eight cards hold two replicas of this deployment. The second differs only in `HABANA_VISIBLE_MODULES=4,5,6,7`, its
+HTTP and distributed-init ports (`--port`, `--nccl-port`; give the first replica a fixed `--nccl-port` too), its
+own `PT_HPU_RECIPE_CACHE_CONFIG` directory, and `SGLANG_HPU_DSV4_WORKER_CPUS` /
+`SGLANG_HPU_DSV4_WORKER_HELPER_CPUS` on other cores. Both replicas boot together and serve 115.4 tok/s each at
+four streams, 230.8 tok/s in total.
+
+The same four-card deployment also runs as the decode side of a prefill/decode split: a prefill instance
+(`--disaggregation-mode prefill --disaggregation-transfer-backend hpu_state`, `SGLANG_HPU_PP2_PIPELINE=0`) on
+modules 0-3 and a decode instance (`--disaggregation-mode decode`, `--base-gpu-id 4`,
+`SGLANG_HPU_PD_DECODE_PP_LOOP=1` plus the variables above) on modules 4-7, behind
+`python/sglang/srt/disaggregation/hpu_state/proxy.py`. With `SGLANG_HPU_DSV41_NATIVE_ROUTER_ROWS=4` and `SGLANG_HPU_DSV41_NATIVE_RMS_NORM=1` it decodes at 14.3 ms a
+token, 112.7 and 148.9 tok/s at two and four streams, four streams keep their 25.9 ms step while an 8k prompt is
+prefilled beside them, and a request's output does not depend on how many others decode beside it. Both instances
+capture their graphs at boot: `--warmups decode_rows` on the decode instance and `--warmups prefill_lengths` with
+`SGLANG_HPU_DSV41_WARMUP_PREFILL_LENGTHS=600,1040,2064` on the prefill instance (which also runs
+`--prefill-max-requests 1`). The split and the second replica use the same cards.
+
+Known limits of this deployment:
+
+- **Decode graphs are captured per row count and per context bucket.** The warmup covers short contexts only. A
+  generation that crosses into a longer bucket (512, 1024, 2048 tokens, then the full context past 2560) captures
+  a new graph on both stages while serving, and every stream stops for one to 2.5 minutes the first time each
+  combination is met after a boot. `SGLANG_HPU_DSV41_DECODE_SEARCH_FLOOR=2048` removes the stalls under 2560
+  tokens: four 600-token streams finish in 59 s instead of 311 s. Contexts past 2560 tokens still capture once.
+- At most `--max-running-requests 4`; four streams total about 40% of four times one stream's rate.
+
+## Original single-request profile (TP8)
+
+The first port validated one serving profile, kept here for reference:
+
+- 8 Gaudi2 devices
+- `--tp-size 8` (tensor parallel)
+- `--pp-size 1` (no pipeline parallelism)
+- `--dp-size 1`, attention CP 1, decode CP 1
+- greedy single-request (C1) prefill and decode
+- no speculative decoding (DSpark/DFlash)
+- compiled decode: the 40-layer decode loop runs as one `hpu_backend`
+  `torch.compile` program. There is no eager decode path to select and no
+  fall-back to one — a capture failure is fatal, because a deployment that
+  silently serves the uncompiled loop is slower than one that stops.
+- no device graph replay: the compiled program is a Synapse recipe per region,
+  not a captured-and-replayed device graph (`htorch.hpu.wrap_in_hpu_graph` needs
+  the lazy frontend, whose per-layer compile is measured in hours).
+- BF16 compute: the checkpoint's 32x32 block-FP8 projections are dequantized at
+  load time. The FP8 channel-scale sidecars of the reference Gaudi build are not
+  prepared yet, so the fused FP8 projection recipes stay disabled.
+
+Any other combination is rejected during argument resolution with a message
+naming the unsupported setting.
+
+## Prerequisites
+
+- Intel Gaudi2 (HL-225) accelerators with the Habana software stack installed.
+- The Habana PyTorch bridge (`habana_frameworks.torch`) importable.
+- The native Gaudi DeepSeek-V4.1 extension (`hpu_dsv4_sparse_attn_pt2*.so`) and
+  its kernel database (`libdeepseek_v4_gaudi2_kernels.so`). Point
+  `SGLANG_HPU_DSV4_NATIVE_LIBRARY` at the extension, or
+  `SGLANG_HPU_DSV4_NATIVE_LIBRARY_DIR` at the directory holding it; the
+  `VLLM_HPU_DSV4_TPC_OP_LIBRARY` / `VLLM_HPU_DSV41_NATIVE_LIBRARY_DIR`
+  variables of a Gaudi vLLM deployment are recognized too. Without it,
+  DeepSeek-V4.1 startup fails with `NativeGaudiUnavailable`.
+- The optional `flashinfer_gaudi` package if you keep the launcher's
+  `--require-flashinfer-gaudi` pre-flight check; without it that check fails with
+  `FlashInferGaudiUnavailable`.
+
+## Host patches
+
+Three edits to installed packages are needed before DeepSeek-V4.1 Flash loads.
+They live in the venv rather than in this repository, so a reprovision loses
+them, and each one fails in a way that does not name the package that caused it.
+Reapply them with the venv's own interpreter:
+
+```bash
+/opt/habana-venv/bin/python devtools/hpu/venv_patches/apply.py
+/opt/habana-venv/bin/python devtools/hpu/venv_patches/apply.py --check
+```
+
+`--check` writes nothing and exits non-zero while anything is unpatched, so it
+works as a smoke test in an image build. Every step is idempotent. `--venv PATH`
+targets another venv, and `--restore-torchaudio` puts that package back for
+bisecting a load failure.
+
+The script patches by transformation rather than by replaying a diff, because a
+reprovision will not necessarily carry the same torchvision or flashinfer build
+and a context-sensitive diff fails closed on a version bump. The diffs as they
+were applied are kept beside it for the record.
+
+| Package | Edit | Symptom without it |
+| --- | --- | --- |
+| torchvision 0.28.0+cu130 | `_meta_registrations.py` tolerates `RuntimeError` | `import torchvision` raises `operator torchvision::nms does not exist`, taking transformers' `AutoImageProcessor` with it |
+| flashinfer-python 0.6.18 | `__init__.py` raises `ImportError` without CUDA | the import passes SGLang's `except ImportError` guard, then dies in a device query with `AssertionError: Torch not compiled with CUDA enabled` |
+| torchaudio 2.11.0 | moved to `/opt/habana-venv/.disabled-pkgs/` | importing it aborts the process instead of raising, so no `try`/`except` contains it |
+
+The triton 3.8.0 downgrade and the `orjson` install are not listed because they
+come from installing this checkout, not from source edits.
+
+## Launch
+
+The launcher applies the Habana environment defaults before importing PyTorch
+and then starts `sglang.launch_server`:
+
+```bash
+python -m sglang.srt.hardware_backend.hpu.launch -- \
+  --model-path deepseek-ai/DeepSeek-V4.1-Flash \
+  --device hpu \
+  --tp-size 8
+```
+
+Print a machine-readable capability report for the current host:
+
+```bash
+python -m sglang.srt.hardware_backend.hpu.launch --print-capability-report
+```
+
+Validate the arguments and print the command instead of launching:
+
+```bash
+python -m sglang.srt.hardware_backend.hpu.launch --dry-run -- \
+  --model-path deepseek-ai/DeepSeek-V4.1-Flash --device hpu --tp-size 8
+```
+
+Before launching, the launcher runs pre-flight checks that do not import
+PyTorch: it verifies the Habana PyTorch bridge is installed, that
+`HABANA_VISIBLE_MODULES` lists exactly `tp_size` distinct modules, and, with
+`--require-flashinfer-gaudi`, that the Gaudi MLA package is installed. A failed
+check exits before the server process starts.
+
+- Add `--require-flashinfer-gaudi` when serving DeepSeek-V4.1.
+- Add `--skip-runtime-check` to bypass the pre-flight checks (for example in a
+  container where the bridge is injected after launch).
+
+### Environment defaults
+
+The launcher sets the following with `setdefault`, so you can override any of
+them in your environment:
+
+```text
+PT_HPU_LAZY_MODE=0
+PT_HPU_ENABLE_LAZY_COLLECTIVES=0
+PT_HPU_EAGER_PIPELINE_ENABLE=1
+PT_HPU_EAGER_COLLECTIVE_PIPELINE_ENABLE=1
+PT_HPU_ENABLE_EAGER_CACHE=0
+PT_HPU_WEIGHT_SHARING=0
+PT_HPU_POOL_MEM_ACQUIRE_PERC=95
+RUNTIME_SCALE_PATCHING=0
+TORCH_DEVICE_BACKEND_AUTOLOAD=0
+OMP_NUM_THREADS=1
+HCCL_PRIM_COLLECTIVE_MASK=0
+```
+
+Set `HABANA_VISIBLE_MODULES` yourself to select the eight device modules, in
+rank order.
+
+### Kernel database
+
+The Gaudi graph compiler cannot lower any operation, including a trivial
+elementwise op, without a kernel database. The pre-flight check warns when
+`GC_KERNEL_PATH` is unset; point it at the Gaudi kernel database before
+launching, for example:
+
+```bash
+export GC_KERNEL_PATH=/path/to/libdeepseek_v4_gaudi2_kernels.so
+```
+
+Without it the first device operation fails with `Graph compile failed`.
+
+## Development environment
+
+SGLang's HPU extra (`sglang[srt_hpu]`, from `python/pyproject_other.toml`) is
+torch-free, so you can run SGLang on an existing Habana PyTorch install without
+disturbing it:
+
+1. Create a venv from the same Python the Habana virtualenv uses.
+2. Add the Habana virtualenv's `site-packages` to the new venv with a `.pth`
+   file, so torch and `habana_frameworks` resolve there.
+3. Install `sglang[runtime_common]`, then remove any `torch`/`triton` the
+   dependency resolver pulled in so the Habana builds win.
+4. Run with `PYTHONPATH=<repo>/python` and the environment above. If
+   `flashinfer_gaudi` lives outside the Habana virtualenv (for example in a
+   sibling checkout), add its parent directory to `PYTHONPATH` too, because a
+   nested venv does not process the Habana virtualenv's `.pth` files.
+
+```bash
+python -m venv "$SGLANG_VENV"
+echo "/opt/habana-venv/lib/python3.12/site-packages" \
+  > "$SGLANG_VENV/lib/python3.12/site-packages/habana.pth"
+"$SGLANG_VENV/bin/pip" install aiohttp anthropic apache-tvm-ffi av blobfile==3.0.0 \
+  build datasets easydict einops fastapi gguf interegular IPython llguidance \
+  mistral_common modelscope msgspec ninja numpy "openai==2.6.1" openai-harmony==0.0.4 \
+  orjson packaging partial_json_parser pillow prometheus-client psutil py-spy pybase64 \
+  pydantic python-multipart "pyzmq>=25.1.2" requests scipy sentencepiece setproctitle \
+  smg-grpc-servicer soundfile==0.13.1 tiktoken tqdm transformers uvicorn uvloop xxhash \
+  compressed-tensors "outlines==0.1.11" "timm==1.0.16" "xgrammar==0.2.7"
+"$SGLANG_VENV/bin/pip" uninstall -y torch torchvision triton
+```
+
+## Verification
+
+DeepSeek-V4.1 has CPU-only unit tests that run without a Gaudi device. They
+exercise the native operator wrappers, the fp4/SWA codecs and RoPE, QKV and
+compressor fusion, the shared CSA2 state, index selection, the prefill
+workspaces, and the `PagedCSA2Attention`/backend orchestration (the native
+kernels are stubbed on the CPU):
+
+```bash
+PYTHONPATH=python python -m pytest test/registered/unit/test_gaudi_v41_*.py
+```
+
+A written audit of this fork against Habana's official SGLang fork (attention
+backend, paged KV metadata, bucketing, graph runner, collectives, and upstream
+drift) is in `python/sglang/srt/hardware_backend/hpu/AUDIT_vs_habana_fork.md`.
+
+## Limitations
+
+- The TP8 profile has no pipeline parallelism; the TP2 x PP2 deployment above does. Data and context
+  parallelism are not supported.
+- Single request (C1) only: batched CSA2 prefill/decode and speculative decoding
+  (DSpark/DFlash) are not ported, and `PagedCSA2Attention.forward_batch` raises
+  `NotImplementedError`.
+- The TP8 profile has no HPU device graph capture or replay; the TP2 x PP2
+  deployment replays a captured TP2 native decode graph per decode shape.
+- **The compiled decode path is the default and it is the fast one.** Decode
+  always runs `compiled_step_loop`; there is no eager path to select and no
+  fall-back to one, because a capture failure that silently serves the plain
+  loop is a deployment that looks healthy and is 5x slower. Measured on
+  gaudi-host, TP8/EP8, C1, greedy: **itl median 0.49 s, first token 3.9 s
+  (2.0 tok/s)**, against 2.42 s/token for the plain loop it replaced.
+- **It needs a recipe cache, and the platform sets one.** Synapse compiles a
+  recipe per traced region; with nowhere to keep them the same kernels are
+  rebuilt every step, which costs ~46 s per step with the device at 0% AIP
+  (0.022 tok/s). The platform applies
+  `PT_HPU_RECIPE_CACHE_CONFIG=~/.cache/sglang/hpu_recipes,false,8192,false`
+  with `setdefault` before the bridge import, so a deployment pointing it at a
+  durable or already-warm cache keeps its own value. The first request after
+  each *process start* costs ~52 s while the process warms, and that is true
+  even with a populated cache (157 recipes on disk) -- the persistent cache
+  does not remove the cold start, only the per-step recompilation. After it,
+  requests measured 3.61 s and 3.61 s, itl median 0.49 s.
+- **`GC_KERNEL_PATH` takes one path, not a list.** Synapse rejects
+  `custom.so:stock.so` with `Flag GC_KERNEL_PATH: Path is not a regular file`,
+  and while it is a list the recipe cache never works at all. The
+  DeepSeek-V4.1 kernel database is named on its own; Synapse reaches its own
+  default kernels without being told. This single detail was worth 93x.
+- **Launch through the Gaudi launcher**, `python -m
+  sglang.srt.hardware_backend.hpu.launch` (also at `devtools/hpu/launch.py`),
+  rather than `sglang.launch_server` directly. Launching directly left all
+  eight scheduler ranks spinning at ~262% CPU when idle; through the launcher
+  an idle rank sits at ~100%.
+- Short extends (at or under `NATIVE_WORK_TOKENS` rows) run the plain layer
+  loop. That is a capture-geometry limit, not a mode: the capture is routed on
+  the forward mode while the attention body inside it splits on the row count,
+  so a short extend would trace the decode body and keep that graph for a later
+  longer extend.
+- The reference Gaudi build's FP8 channel-scale sidecars are not prepared, so
+  the fused FP8 projection recipes stay on the BF16 path described above.
+
+The native kernel orchestration lives in
+`python/sglang/srt/hardware_backend/hpu/dsv4/` (`attention.py`, `ops.py`,
+`state.py`, `weights.py`); `attention/dsv4_backend.py` is the model-facing
+integration point.

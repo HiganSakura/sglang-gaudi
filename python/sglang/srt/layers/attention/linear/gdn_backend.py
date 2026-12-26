@@ -22,10 +22,12 @@ from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import get_exec, get_memory, get_schedule
-from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_hpu, is_npu, is_xpu
 from sglang.srt.utils.common import rank0_log
 
 _is_hip = is_hip()
+# configs/qwen3_next.py allocates the HPU conv state taps-major: [slots, conv_kernel - 1, dim].
+_conv_taps_major = is_hpu()
 
 if not is_cpu():
     from sglang.kernels.ops.attention.fla.chunk_delta_h import (
@@ -183,6 +185,12 @@ elif is_cpu():
     causal_conv1d_fn = causal_conv1d_fn_cpu
     causal_conv1d_update = causal_conv1d_update_cpu
     fused_gdn_gating = torch.ops.sgl_kernel.fused_gdn_gating_cpu
+elif is_hpu():
+    from sglang.srt.hardware_backend.hpu import gdn as hpu_gdn
+
+    causal_conv1d_fn = hpu_gdn.causal_conv1d_fn
+    causal_conv1d_update = hpu_gdn.causal_conv1d_update
+    fused_gdn_gating = hpu_gdn.gdn_gating
 
 
 def flashinfer_gdn_prefill_default(model_runner: ModelRunner) -> Optional[str]:
@@ -255,6 +263,10 @@ class GDNKernelDispatcher:
         prefill_backend: LinearAttnKernelBackend,
         verify_backend: Optional[LinearAttnKernelBackend] = None,
     ):
+        self.hpu_decode_step = None
+        if is_hpu():
+            self._init_hpu(decode_backend, prefill_backend, verify_backend)
+            return
         triton_kernel = TritonGDNKernel()
         self.tree_verify_kernel = triton_kernel
 
@@ -370,9 +382,33 @@ class GDNKernelDispatcher:
             f"packed_decode={self.supports_packed_decode}"
         )
 
+    def _init_hpu(
+        self,
+        decode_backend: LinearAttnKernelBackend,
+        prefill_backend: LinearAttnKernelBackend,
+        verify_backend: Optional[LinearAttnKernelBackend],
+    ) -> None:
+        # Gaudi has one GDN kernel; the default backend names (triton) select it, any other choice is an error.
+        chosen = [decode_backend, prefill_backend] + ([verify_backend] if verify_backend else [])
+        if not all(backend.is_triton() for backend in chosen):
+            raise ValueError(f"HPU runs GDN only through its own kernel; got {chosen}")
+        from sglang.srt.layers.attention.linear.kernels.gdn_hpu import HPUGDNKernel
+
+        kernel = HPUGDNKernel()
+        self.decode_kernel = self.extend_kernel = kernel
+        self.verify_kernel = self.tree_verify_kernel = kernel
+        self.verify_kernel_is_flashinfer = False
+        self.supports_packed_decode = kernel.supports_packed_decode
+        self.hpu_decode_step = kernel.decode_step
+        rank0_log("GDN kernel dispatcher: HPUGDNKernel (native packed decode, PyTorch chunked prefill)")
+
     @property
     def extend_uses_state_checkpoints(self) -> bool:
         return self.extend_kernel.uses_state_checkpoints
+
+    @property
+    def extend_snapshots_track_state(self) -> bool:
+        return self.extend_kernel.snapshots_track_state
 
     def packed_decode(
         self,
@@ -521,8 +557,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
         super().__init__(model_runner)
         self.enable_mis = get_exec().features.enable_mis
         self.mis_metadata: Optional[GDNMISMetadata] = None
+        conv_states = model_runner.req_to_token_pool.mamba_pool.mamba_cache.conv[0]
+        # The base class reads conv_states_shape[-1] as the window length; as KDA does, expose the
+        # [.., dim, window] shape of a taps-major pool.
         self.conv_states_shape = (
-            model_runner.req_to_token_pool.mamba_pool.mamba_cache.conv[0].shape
+            conv_states.transpose(-1, -2).shape if _conv_taps_major else conv_states.shape
         )
         if not is_cpu() and not is_npu():
             assert self.conv_states_shape[-1] < FLA_CHUNK_SIZE, (
@@ -667,6 +706,26 @@ class GDNAttnBackend(MambaAttnBackendBase):
         replayssm_d = layer_cache.replayssm_d
         replayssm_k = layer_cache.replayssm_k
         replayssm_g = layer_cache.replayssm_g
+
+        if self.kernel_dispatcher.hpu_decode_step is not None:
+            core_attn_out = self.kernel_dispatcher.hpu_decode_step(
+                mixed_qkv,
+                a,
+                b,
+                conv_states=conv_states,
+                conv_weights=layer.conv_weights,
+                conv_bias=layer.bias,
+                activation=layer.activation,
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                ssm_pool=self.req_to_token_pool.mamba_pool.mamba_cache.temporal,
+                pool_layer=self.req_to_token_pool.mamba2_layer_index(layer.layer_id),
+                cache_indices=cache_indices,
+            )
+            self._track_mamba_state_decode(
+                forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
+            )
+            return core_attn_out
 
         return_z = False
         conv_already_applied = False
@@ -920,6 +979,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 ssm_states=ssm_states,
                 cache_indices=cache_indices,
             )
+        if is_hpu() and not is_target_verify and conv_states.is_contiguous() and ssm_states.is_contiguous():
+            return self._forward_extend_hpu(layer, forward_batch, mixed_qkv, a, b, conv_states, ssm_states)
         if is_target_verify:
             assert isinstance(mamba_cache_params, MambaPool.SpeculativeState)
             intermediate_state_cache = mamba_cache_params.intermediate_ssm
@@ -993,9 +1054,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
         else:
             mixed_qkv = mixed_qkv.transpose(0, 1)
             if forward_metadata.has_mamba_track_mask:
-                mixed_qkv_to_track = mixed_qkv[
-                    :, forward_metadata.track_conv_indices
-                ].transpose(0, 1)
+                # [dim, rows, window] -> the pool's per-slot layout.
+                mixed_qkv_to_track = mixed_qkv[:, forward_metadata.track_conv_indices]
+                mixed_qkv_to_track = (
+                    mixed_qkv_to_track.permute(1, 2, 0)
+                    if _conv_taps_major
+                    else mixed_qkv_to_track.transpose(0, 1)
+                )
                 conv_states[forward_metadata.conv_states_mask_indices] = (
                     mixed_qkv_to_track
                 )
@@ -1099,6 +1164,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 )
         else:
             g, beta = fused_gdn_gating(layer.A_log, a, b, layer.dt_bias)
+            snapshots = self.kernel_dispatcher.extend_snapshots_track_state
+            track_kwargs = (
+                {"track_chunk_idx": forward_metadata.track_chunk_idx} if snapshots else {}
+            )
             core_attn_out, last_recurrent_state, h = self.kernel_dispatcher.extend(
                 q=query,
                 k=key,
@@ -1108,6 +1177,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 ssm_states=ssm_states_contig,
                 cache_indices=state_cache_indices,
                 query_start_loc=query_start_loc,
+                seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+                has_initial_state=has_initial_states,
                 state_checkpoint_cu_starts=(
                     forward_metadata.state_checkpoint_cu_starts
                 ),
@@ -1116,6 +1187,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     forward_metadata.state_checkpoint_every_n_tokens
                 ),
                 output=kwargs.get("linear_attn_output"),
+                **track_kwargs,
             )
 
             if is_npu() and last_recurrent_state is not None:
@@ -1132,9 +1204,55 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
             if forward_metadata.has_mamba_track_mask:
                 self._track_mamba_state_extend(
-                    forward_batch, h, ssm_states, forward_metadata
+                    forward_batch,
+                    None if snapshots else h,
+                    ssm_states,
+                    forward_metadata,
+                    h_track_buf=h if snapshots else None,
                 )
 
+        return core_attn_out
+
+    def _forward_extend_hpu(self, layer, forward_batch, mixed_qkv, a, b, conv_states, ssm_states):
+        """The extend path for Gaudi: the prefix cache's conv windows tracked as the generic path tracks them, then
+        the conv, gating and chunked rule as one compiled graph (``hpu.gdn.prefill``), then the tracked states."""
+        from sglang.srt.hardware_backend.hpu import gdn as hpu_gdn
+
+        forward_metadata = self.forward_metadata
+        if forward_metadata.has_mamba_track_mask:
+            # [dim, rows, window] -> the pool's per-slot layout.
+            mixed_qkv_to_track = mixed_qkv.transpose(0, 1)[:, forward_metadata.track_conv_indices]
+            mixed_qkv_to_track = (
+                mixed_qkv_to_track.permute(1, 2, 0) if _conv_taps_major else mixed_qkv_to_track.transpose(0, 1)
+            )
+            conv_states[forward_metadata.conv_states_mask_indices] = mixed_qkv_to_track
+        snapshots = self.kernel_dispatcher.extend_snapshots_track_state
+        core_attn_out, h = hpu_gdn.prefill(
+            mixed_qkv,
+            a,
+            b,
+            conv_weights=layer.conv_weights,
+            conv_bias=layer.bias,
+            activation=layer.activation,
+            A_log=layer.A_log,
+            dt_bias=layer.dt_bias,
+            conv_states=conv_states,
+            ssm_states=ssm_states,
+            cache_indices=forward_metadata.mamba_cache_indices,
+            seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+            has_initial_state=forward_batch.extend_prefix_lens > 0,
+            split=(layer.q_dim, layer.k_dim, layer.v_dim),
+            heads=(layer.num_q_heads, layer.num_k_heads, layer.num_v_heads),
+            track_chunks=forward_metadata.track_chunk_idx if snapshots else None,
+        )
+        if forward_metadata.has_mamba_track_mask:
+            self._track_mamba_state_extend(
+                forward_batch,
+                None if snapshots else h,
+                ssm_states,
+                forward_metadata,
+                h_track_buf=h if snapshots else None,
+            )
         return core_attn_out
 
     def _forward_extend_mis(

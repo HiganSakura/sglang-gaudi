@@ -154,9 +154,14 @@ class NGramPool:
         self.size = size
         self.context_len = context_len
         self.eos_token_id = eos_token_id
+        # The history feeds a 64-bit integer hash, and a Gaudi card computes int64 in
+        # its low 32 bits: there the history lives on the host, where the hash runs.
+        if torch.device(device).type == "hpu":
+            device = "cpu"
         self.device = device
         self.context = None
         self.intermediate_context = None
+        self._pending = []
         if context_len <= 0:
             return
 
@@ -192,51 +197,81 @@ class NGramPool:
     def enabled(self) -> bool:
         return self.context is not None
 
+    def _slots(self, indices: torch.Tensor) -> torch.Tensor:
+        return indices.to(device=self.context.device, dtype=torch.long)
+
+    def defer_commit(self, slots: torch.Tensor, steps: torch.Tensor) -> None:
+        """A verify's commit whose accepted steps are still on the card (Gaudi, where the history is on the host):
+        slot ``slots[i]`` takes the intermediate context of row i at ``steps[i]`` (-1: none), applied at the next
+        access, by which time the card has them (the next verify reads its own tokens back first)."""
+        if self.intermediate_context is None:
+            raise RuntimeError("a deferred n-gram commit needs the verify's intermediate context")
+        rows = slots.shape[0]
+        self._pending.append((slots, steps, self.intermediate_context[:rows].clone()))
+
+    def _resolve(self) -> None:
+        pending, self._pending = self._pending, []
+        for slots, steps, contexts in pending:
+            slots, steps = torch.stack([slots.long(), steps.long()]).cpu().unbind(0)
+            keep = steps >= 0
+            if bool(keep.any()):
+                rows = torch.arange(slots.shape[0])[keep]
+                self.context[slots[keep]] = contexts[rows, steps[keep]]
+
     def get_context(self, indices: torch.Tensor) -> torch.Tensor:
+        self._resolve()
         assert self.context is not None
-        return self.context.index_select(0, indices.to(dtype=torch.long))
+        return self.context.index_select(0, self._slots(indices))
 
     def set_context(self, indices: torch.Tensor, context: torch.Tensor):
+        self._resolve()
         if self.context is not None and indices.numel() > 0:
-            self.context[indices.to(dtype=torch.long)] = context.to(
+            self.context[self._slots(indices)] = context.to(
                 device=self.context.device, dtype=self.context.dtype
             )
 
     def set_intermediate_context(self, context: torch.Tensor):
+        self._resolve()
         if self.intermediate_context is not None and context.numel() > 0:
             self.intermediate_context[: context.shape[0], : context.shape[1]].copy_(
                 context.to(device=self.context.device, dtype=self.context.dtype)
             )
 
     def clear(self):
+        self._resolve()
         if self.context is not None:
             self.context.fill_(self.eos_token_id)
 
     # SlotIndexedState: slot is dim 0, no layer dim.
 
     def reset_slots(self, indices: torch.Tensor) -> None:
+        self._resolve()
         if self.context is not None and indices.numel() > 0:
-            self.context[indices.to(dtype=torch.long)] = self.eos_token_id
+            self.context[self._slots(indices)] = self.eos_token_id
 
     def copy_slots(self, src_index: torch.Tensor, dst_index: torch.Tensor) -> None:
+        self._resolve()
         if self.context is not None:
-            src = src_index.to(dtype=torch.long)
-            dst = dst_index.to(dtype=torch.long)
+            src = self._slots(src_index)
+            dst = self._slots(dst_index)
             self.context[dst] = self.context[src]
 
     def get_cpu_slots(self, indices: torch.Tensor) -> Any:
+        self._resolve()
         if self.context is None:
             return None
-        return self.context[indices.to(dtype=torch.long)].to("cpu", non_blocking=True)
+        return self.context[self._slots(indices)].to("cpu", non_blocking=True)
 
     def load_cpu_slots(self, data: Any, indices: torch.Tensor) -> None:
+        self._resolve()
         if self.context is None or data is None:
             return
-        self.context[indices.to(dtype=torch.long)] = data.to(
+        self.context[self._slots(indices)] = data.to(
             self.context.device, non_blocking=True
         )
 
     def iter_transfer_state_entries(self):
+        self._resolve()
         """Yield replicated request-wide N-gram history for PD transfer."""
         if self.context is not None:
             yield "ple_ngram", self.context, None, PLE_NGRAM_STATE_LAYER_ID

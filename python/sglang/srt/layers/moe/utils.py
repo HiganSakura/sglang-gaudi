@@ -22,9 +22,10 @@ from sglang.srt.runtime_context import (
     get_server_args,
     get_spec,
 )
-from sglang.srt.utils import is_cuda, is_npu
+from sglang.srt.utils import is_cuda, is_hpu, is_npu
 
 _is_npu = is_npu()
+_is_hpu = is_hpu()
 
 from sglang.srt.utils.common import log_info_on_rank0
 
@@ -718,6 +719,8 @@ def should_use_dp_reduce_scatterv():
         and get_parallel().attn_dp_size > 1
         and get_parallel().tp_size == get_parallel().attn_dp_size
         and get_parallel().moe_ep_size == get_parallel().attn_dp_size
+        # reduce_scatterv is a pynccl collective; groups without it (Gaudi's HCCL) combine by all-reduce.
+        and getattr(get_parallel().tp_group.pynccl_comm, "available", False)
     )
 
 
@@ -831,7 +834,11 @@ def post_experts_all_reduce(hidden_states: torch.Tensor) -> torch.Tensor:
     if reduce_ep and reduce_tp and can_merge_post_experts_all_reduce():
         return tensor_model_parallel_all_reduce(hidden_states)
 
-    if reduce_ep:
+    if reduce_ep and _is_hpu:
+        # Summed in FP32: HCCL's ring sums each chunk in an order set by its offset, so a BF16 sum makes a token's
+        # result depend on its row in the DP-gathered buffer, i.e. on which rank serves the request.
+        hidden_states = moe_expert_parallel_all_reduce(hidden_states.float()).to(hidden_states.dtype)
+    elif reduce_ep:
         hidden_states = moe_expert_parallel_all_reduce(hidden_states)
     if reduce_tp:
         hidden_states = moe_tensor_model_parallel_all_reduce(hidden_states)

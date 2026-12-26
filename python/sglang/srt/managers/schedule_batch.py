@@ -1125,6 +1125,9 @@ class Req(ReqDllmMixin):
             ) + lora_id  # lora_id is concatenated to the extra key
 
         self.extra_key = extra_key
+        # Added to every M-RoPE position of this request (layers/rotary_embedding/dual_range.py): 0 reads the native
+        # rope, N the YaRN rows stacked after it. Set once at admission (managers/rope_window.py).
+        self.rope_position_offset = 0
         self.cache_salt = cache_salt or None
         self.lora_id = lora_id
         self.routing_key = routing_key
@@ -2206,9 +2209,8 @@ def set_mamba_track_indices_from_reqs(
     spec track plan, see mamba_lazy_spec_prepare).
     """
     req_to_token_pool = batch.req_to_token_pool
-    all_buffers = req_to_token_pool.req_index_to_mamba_ping_pong_track_buffer_mapping[
-        batch.req_pool_indices
-    ]  # (bs, ping_pong_size), int64, on device
+    # (requests, ping_pong_size), int64, on device
+    all_buffers = req_to_token_pool.req_index_to_mamba_ping_pong_track_buffer_mapping
     if track_positions is None:
         # Guard: mamba_next_track_idx may be None for requests that haven't
         # gone through _alloc_ping_pong_buffer yet (e.g., spec v2 verify path).
@@ -2222,18 +2224,15 @@ def set_mamba_track_indices_from_reqs(
             for req in batch.reqs
         ]
     batch.mamba_track_buffer_indices = list(track_positions)
-    idx = (
-        torch.tensor(
-            track_positions,
-            dtype=torch.int64,
-            pin_memory=True,
-        )
-        .unsqueeze(1)
-        .to(device=all_buffers.device, non_blocking=True)
-    )
-    batch.mamba_track_indices = (
-        torch.gather(all_buffers, 1, idx).squeeze(1).to(torch.int64)
-    )
+    # Each request's buffer as a row of the flattened mapping, indexed on the host: a device gather over the int64
+    # mapping does not compile on Gaudi.
+    width = all_buffers.shape[1]
+    rows = torch.tensor(
+        [req.kv.req_pool_idx * width + position for req, position in zip(batch.reqs, track_positions)],
+        dtype=torch.int64,
+        pin_memory=is_pin_memory_available(all_buffers.device),
+    ).to(device=all_buffers.device, non_blocking=True)
+    batch.mamba_track_indices = all_buffers.reshape(-1).index_select(0, rows).to(torch.int64)
 
 
 def release_req(
@@ -2720,6 +2719,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             req.logprob_start_len = max(req.logprob_start_len, encoder_len)
 
     def prepare_for_extend(self):
+        from sglang.srt.hardware_backend.hpu.lazy import flush_lazy_graph as _fp
+
+        _fp("P1-pfe-start")
         self.forward_mode = ForwardMode.EXTEND
 
         if self.is_dllm():
@@ -2787,6 +2789,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         out_cache_loc, req_pool_indices_tensor, req_pool_indices_cpu = alloc_for_extend(
             self
         )
+        _fp("P2-post-alloc")
 
         # Set fields
         input_embeds = []
@@ -3640,7 +3643,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 req.decode_batch_idx for req in self.reqs
             ]
             # async H2D
-            self.mamba_track_mask = track_mask_cpu.pin_memory().to(
+            # Pinned only where pinning is cheap: on Gaudi a pinned allocation waits ~3 ms behind the busy card,
+            # every decode step.
+            if is_pin_memory_available(self.device):
+                track_mask_cpu = track_mask_cpu.pin_memory()
+            self.mamba_track_mask = track_mask_cpu.to(
                 device=self.device, non_blocking=True
             )
 

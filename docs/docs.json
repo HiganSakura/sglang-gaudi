@@ -1092,6 +1092,12 @@
               "docs/hardware-platforms/amd_gpu",
               "docs/hardware-platforms/apple_metal",
               {
+                "group": "Intel Gaudi HPUs",
+                "pages": [
+                  "docs/hardware-platforms/gaudi-hpus"
+                ]
+              },
+              {
                 "group": "Ascend NPUs",
                 "pages": [
                   {

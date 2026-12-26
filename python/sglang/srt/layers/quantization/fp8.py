@@ -102,6 +102,7 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_gfx1250_supported,
     is_hip,
+    is_hpu,
     is_musa,
     is_npu,
     is_xpu,
@@ -120,6 +121,7 @@ if TYPE_CHECKING:
 
 _is_hip = is_hip()
 _is_cuda = is_cuda()
+_is_hpu = is_hpu()
 _is_musa = is_musa()
 _is_npu = is_npu()
 _is_cpu_amx_available = cpu_has_amx_support()
@@ -393,6 +395,12 @@ class Fp8Config(QuantizationConfig):
                 )
 
                 return NPUMXFP8LinearMethod(self)
+            if _is_hpu and not self.is_checkpoint_fp8_serialized:
+                from sglang.srt.hardware_backend.hpu.linear_fp8_online import (
+                    HPUOnlineFp8LinearMethod,
+                )
+
+                return HPUOnlineFp8LinearMethod()
             return Fp8LinearMethod(self)
         elif isinstance(layer, FusedMoE):
             if is_layer_skipped(
@@ -1292,6 +1300,20 @@ class Fp8LinearMethod(LinearMethodBase):
         )
 
 
+def _dpx_pages_experts() -> bool:
+    """Whether the DP-X expert cache is paging the planes, which makes the padding repack unnecessary.
+
+    The repack allocates a second copy of every plane to pad the intermediate; the prepared operator takes the planes
+    unchanged ("none of the 2160 MiB that the repack needed", hpu/moe.py), so under DP-X the copy is skipped and the
+    planes stay the pool's buffers (SERVING_PERFORMANCE.md 524).
+    """
+    try:
+        from sglang.srt.hardware_backend.hpu.dsv4.host_tier import dpx_layout
+    except ImportError:  # a build without the HPU backend
+        return False
+    return dpx_layout()
+
+
 class Fp8MoEMethod(FusedMoEMethodBase):
     """MoE method for FP8.
     Supports loading FP8 checkpoints with static weight scale and
@@ -1416,9 +1438,19 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         # WEIGHTS
         if is_fp4_expert:
+            # Under DP-X these planes are the card's expert slot pool, not the checkpoint's experts: the routing emits
+            # slot ids and the operator indexes this plane with them (SERVING_PERFORMANCE.md 520).  The count comes from
+            # the artifact because create_weights runs before the model exists; every other layout gets its own count
+            # back unchanged.
+            from sglang.srt.hardware_backend.hpu.dsv4.host_tier import dpx_plane_experts
+
+            # The layer's prefix decides: the target's routed layers are the pool's, a draft's stage keeps its own
+            # allocation (SERVING_PERFORMANCE.md 649).
+            _dpx = dpx_plane_experts(int(num_experts), prefix=getattr(layer, "layer_name", ""))
+            plane_experts = int(num_experts) if _dpx is None else int(_dpx)
             w13_weight = torch.nn.Parameter(
                 torch.empty(
-                    num_experts,
+                    plane_experts,
                     w13_num_shards * intermediate_size_per_partition,
                     hidden_size // 2,
                     dtype=torch.int8,
@@ -1427,7 +1459,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             )
             w2_weight = torch.nn.Parameter(
                 torch.empty(
-                    num_experts,
+                    plane_experts,
                     hidden_size,
                     intermediate_size_per_partition // 2,
                     dtype=torch.int8,
@@ -1438,7 +1470,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             # INT4 MoE weight - INT32 packed
             w13_weight = torch.nn.Parameter(
                 torch.empty(
-                    num_experts,
+                    plane_experts,
                     w13_num_shards * intermediate_size_per_partition,
                     hidden_size // 8,
                     dtype=params_dtype,
@@ -1447,7 +1479,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             )
             w2_weight = torch.nn.Parameter(
                 torch.empty(
-                    num_experts,
+                    plane_experts,
                     hidden_size,
                     intermediate_size_per_partition // 8,
                     dtype=params_dtype,
@@ -1457,7 +1489,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         else:
             w13_weight = torch.nn.Parameter(
                 torch.empty(
-                    num_experts,
+                    plane_experts,
                     w13_up_dim,
                     hidden_size,
                     dtype=params_dtype,
@@ -1466,7 +1498,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             )
             w2_weight = torch.nn.Parameter(
                 torch.empty(
-                    num_experts,
+                    plane_experts,
                     hidden_size,
                     w2_up_dim,
                     dtype=params_dtype,
@@ -1488,7 +1520,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         if with_bias:
             w13_weight_bias = torch.nn.Parameter(
                 torch.empty(
-                    num_experts,
+                    plane_experts,
                     w13_num_shards * intermediate_size_per_partition,
                     dtype=torch.float32,
                 ),
@@ -1733,7 +1765,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 # 128, SGLang previously defaulted to 0 -> computed the padded region).
                 layer.intermediate_pad = padded_inter - inter_per_part
                 layer.hidden_pad = 0
-                if padded_inter != inter_per_part:
+                if padded_inter != inter_per_part and not _dpx_pages_experts():
                     pad_amount = padded_inter - inter_per_part
                     fp4_block_k = 32
 
@@ -2417,6 +2449,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             layer.w2_weight.is_shuffled = True
 
     def process_weights_after_loading(self, layer: Module) -> None:
+        if _dpx_pages_experts():
+            # The planes are the pool and already in the operator's layout (hpu/moe.py takes them unchanged), so there
+            # is nothing to repack - and repacking is a second copy of a plane the card cannot afford
+            # (SERVING_PERFORMANCE.md 525: 2025 MB wanted with 1.2 GiB free).
+            return
+
         if _is_hip and _use_hip_int4:
             self.process_weights_hip_int4(layer)
 
@@ -2879,6 +2917,15 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         x = dispatch_output.hidden_states
         moe_runner_config = self.moe_runner_config
+
+        if _is_hpu:
+            # Gaudi runs the routed experts on the native MXFP4 fused kernel,
+            # which owns both the dequantization and the whole gated MoE.
+            from sglang.srt.hardware_backend.hpu.moe import hpu_mxfp4_moe_apply
+
+            hpu_combine = hpu_mxfp4_moe_apply(self, layer, dispatch_output)
+            if hpu_combine is not None:
+                return hpu_combine
 
         if _is_npu and self.is_fp4_expert:
             from sglang.srt.layers.moe.moe_runner.ascend import AscendQuantInfo

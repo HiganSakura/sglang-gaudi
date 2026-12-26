@@ -324,9 +324,17 @@ def _patch_image_processor_kwargs():
             return original(self, images, *args, **kwargs)
 
         BaseImageProcessor.__call__ = safe_call
-    except ImportError:
+    except Exception as exc:
+        # Optional patch: skipping it only leaves multimodal processors with their
+        # upstream __call__. The guard must be wider than ImportError, because
+        # importing transformers' image path also imports torchvision, and a
+        # torchvision that does not match the installed torch raises RuntimeError
+        # (for example "operator torchvision::qnms does not exist"). Catching only
+        # ImportError let that abort `import sglang` for a text-only model that
+        # never touches an image processor.
         logger.debug(
-            "_patch_image_processor_kwargs: BaseImageProcessor not importable, patch skipped"
+            "_patch_image_processor_kwargs: BaseImageProcessor not usable (%s), patch skipped",
+            exc,
         )
 
 
@@ -357,9 +365,14 @@ def _patch_image_process_cuda_tensor():
                 return _orig(self, image, *args, **kwargs)
 
             cls.process_image = patched_process_image
-    except ImportError:
+    except Exception as exc:
+        # Optional patch, and the same reasoning as _patch_image_processor_kwargs:
+        # importing transformers' image backends imports torchvision, which raises
+        # RuntimeError rather than ImportError when it does not match the installed
+        # torch. Skipping the patch must not abort `import sglang`.
         logger.debug(
-            "_patch_image_process_cuda_tensor: required modules not importable, patch skipped"
+            "_patch_image_process_cuda_tensor: required modules not usable (%s), patch skipped",
+            exc,
         )
 
 

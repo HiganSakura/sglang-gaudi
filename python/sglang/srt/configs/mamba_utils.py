@@ -202,6 +202,7 @@ class Mamba2StateShape:
         state_size: int,
         conv_kernel: int,
         conv_shard_groups: Optional[List[int]] = None,
+        conv_taps_major: bool = False,
     ) -> "Mamba2StateShape":
         # The q/k projections are sharded by `num_k_heads // tp` heads (the
         # ORIGINAL n_groups, before the conv head-shard extension below), so the
@@ -223,6 +224,9 @@ class Mamba2StateShape:
 
         # contiguous along 'dim' axis
         conv_state_shape = divide(conv_dim, tp_world_size), conv_kernel - 1
+        if conv_taps_major:
+            # (conv_kernel - 1, dim): the channel axis innermost, for backends whose vector ops run along it.
+            conv_state_shape = conv_state_shape[::-1]
 
         # These are not TP-ed as they depend on A, dt_bias, D
         # - they are typically small

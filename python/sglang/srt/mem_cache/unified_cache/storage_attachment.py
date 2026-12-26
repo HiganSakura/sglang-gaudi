@@ -98,7 +98,6 @@ class StorageAttachment:
         try:
             (
                 extra_config,
-                prefetch_threshold,
                 prefetch_timeout_base,
                 prefetch_timeout_per_ki_token,
                 hicache_storage_pass_prefix_keys,
@@ -114,10 +113,8 @@ class StorageAttachment:
             )
 
         try:
-            prefetch_threshold = self.resolve_prefetch_threshold(prefetch_threshold)
             controller.attach_storage_backend(
                 storage_backend=storage_backend,
-                prefetch_threshold=prefetch_threshold,
                 model_name=served_model_name,
                 storage_backend_extra_config=extra_config,
                 host_pools=controller.mem_pool_host.entries,
@@ -130,7 +127,6 @@ class StorageAttachment:
 
         self.apply_runtime_config(
             storage_backend=storage_backend,
-            prefetch_threshold=prefetch_threshold,
             prefetch_timeout_base=prefetch_timeout_base,
             prefetch_timeout_per_ki_token=prefetch_timeout_per_ki_token,
             hicache_storage_pass_prefix_keys=hicache_storage_pass_prefix_keys,
@@ -212,7 +208,6 @@ class StorageAttachment:
         self,
         *,
         storage_backend: Optional[str],
-        prefetch_threshold: int,
         prefetch_timeout_base: float,
         prefetch_timeout_per_ki_token: float,
         hicache_storage_pass_prefix_keys: bool,
@@ -239,7 +234,6 @@ class StorageAttachment:
                 )
 
         cache.enable_storage = enable_storage
-        cache.prefetch_threshold = prefetch_threshold
         cache.prefetch_timeout_base = prefetch_timeout_base
         cache.prefetch_timeout_per_page = (
             cache.page_size / 1024 * prefetch_timeout_per_ki_token
@@ -253,16 +247,6 @@ class StorageAttachment:
             )
         else:
             cache.storage_metrics_collector = None
-
-    def resolve_prefetch_threshold(self, configured: int) -> int:
-        """Use the same complete-window minimum for every buffer-mode anchor."""
-        cache = self._cache
-        window = cache.sliding_window_size
-        if not window or cache.host_memory_mode != "buffer_only":
-            return configured
-        page_size = cache.page_size
-        window_tokens = ((window + page_size - 1) // page_size) * page_size
-        return max(configured, window_tokens)
 
     def _resolve_metrics_collector(
         self,

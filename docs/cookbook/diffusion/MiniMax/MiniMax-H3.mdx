@@ -288,6 +288,19 @@ Spectrum. See the 4090 table in Benchmarks.
   --spectrum-flex-window 1.0
 ```
 
+A `sglang serve` deployment takes the same schedule per request on
+`/v1/videos`; requests without it run every step, unless the server was
+started with `--minimax-h3-spectrum 11,5,1.0`, which makes that schedule the
+default. Then `"enable_spectrum": false` (or an explicit `quality`) runs every
+step:
+
+```json Request fields
+{
+  "enable_spectrum": true,
+  "spectrum_params": {"warmup_steps": 11, "window_size": 5, "flex_window": 1.0}
+}
+```
+
 The first launch resolves every selected source through the normal Hub path. If
 a repository requires authentication, export a Hugging Face token in the
 server environment; no manual pre-download is required.
@@ -500,7 +513,9 @@ completed MP4.
 
 <Tab title="T2VA">
 
-MiniMax-H3 supports output durations from 4 through 15 seconds, inclusive. The
+MiniMax-H3 is released for output durations from 4 through 15 seconds; the
+server accepts 1 through 15 (a clip rounds up to 17n+5 frames, so 1 s is 39
+frames). The
 following request keeps the verified 5-second profile at a 768-pixel short
 edge. MiniMax-H3 resolves the aligned output canvas and frame count from
 `target`.

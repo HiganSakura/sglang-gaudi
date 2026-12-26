@@ -695,6 +695,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self.scheduler.server_args,
             self.is_mla_backend,
         )
+        if self.transfer_backend == TransferBackend.HPU_STATE:
+            kv_manager.scheduler = self.scheduler
         if (
             get_disagg().disaggregation_decode_host_receive_threshold > 0
             and not kv_manager.supports_host_destination
@@ -771,8 +773,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 req, is_rebootstrap=is_rebootstrap
             )
 
-            # NOTE: fake transfer does not need to resolve prefill dp rank in the pending queue
-            if _is_fake_transfer(req):
+            # NOTE: fake transfer does not need to resolve prefill dp rank in the pending queue, nor does the
+            # hpu_state handover, which needs no prefill info (both sides key the state by the bootstrap room)
+            if _is_fake_transfer(req) or self.transfer_backend == TransferBackend.HPU_STATE:
                 decode_req.kv_receiver.init(0)
                 return
 
@@ -1728,6 +1731,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
         assert decode_req.metadata_buffer_index is not None
         page_indices = self._transfer_page_indices(decode_req, kv_indices, page_size)
+        if self.transfer_backend == TransferBackend.HPU_STATE:
+            decode_req.kv_receiver.req_pool_idx = decode_req.req.kv.req_pool_idx
         if (
             metadata_kwargs.get("destination") != KVTransferDestination.HOST
             and self.transfer_queue.enable_staging
@@ -2402,6 +2407,14 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             prealloc_queue.note_destinations_queued(len(decode_reqs))
 
     def _commit_transfer_to_req(self, decode_req: DecodeRequest):
+        if get_disagg().disaggregation_transfer_backend == TransferBackend.HPU_STATE.value:
+            # The engram n-gram history is per-request model state outside the attention state the handover carries;
+            # the prompt's extend wrote it on the prefill side, so seed it here from the prompt.
+            hasher = getattr(
+                getattr(self.scheduler.tp_worker.model_runner.model, "model", None), "engram_hasher", None
+            )
+            if hasher is not None:
+                hasher.seed_history(decode_req.req.kv.req_pool_idx, decode_req.req.origin_input_ids)
         # Preserve the checksum before the metadata slot is freed so it can be
         # re-verified when the request enters a batch, including after retraction.
         idx = decode_req.metadata_buffer_index

@@ -9,6 +9,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_schedule,
+    requests_pin_mamba_states,
 )
 from sglang.srt.utils import get_bool_env_var, is_gfx95_supported, is_hip
 
@@ -68,6 +69,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     zero_match_result,
 )
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
+from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
@@ -688,6 +690,10 @@ class PrefillAdder:
             (SWATokenToKVPoolAllocator, DeepSeekV4HiSparseTokenToKVPoolAllocator),
         )
         self.is_hybrid_ssm_cache = self.tree_cache.supports_mamba()
+        # Mamba states a request's tree lock leaves evictable (see requests_pin_mamba_states).
+        self.unpinned_lock_components = (
+            () if requests_pin_mamba_states() else (ComponentType.MAMBA,)
+        )
         # A new state slot eats shared-gap bytes that `rem_total_tokens` counts
         # as free, so reserve per slot or admission over-commits. Gate on the
         # ALLOCATOR, not `is_hybrid_ssm_cache`: that is False for `ChunkCache`,
@@ -1024,7 +1030,13 @@ class PrefillAdder:
 
     def _req_inc_lock_ref(self, req: Req):
         # Persist the release receipt.
-        req.lock_receipt = self.tree_cache.inc_lock_ref(req.last_node).to_dec_params()
+        if self.unpinned_lock_components:
+            result = self.tree_cache.inc_lock_ref(
+                req.last_node, skip_lock_components=self.unpinned_lock_components
+            )
+        else:
+            result = self.tree_cache.inc_lock_ref(req.last_node)
+        req.lock_receipt = result.to_dec_params()
 
     def _kv_shard_reserve_scratch(self, prefix_len: int, extend_len: int) -> bool:
         """Reserve scratch or return False to defer; no-op when sharding is off.

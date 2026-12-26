@@ -42,6 +42,10 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     minimax_h3_packed_sequence,
     minimax_h3_packed_sequence_ref2va_blocks,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.packed_tokens import (
+    minimax_h3_patchify_video_latent,
+    minimax_h3_unpatchify_video_tokens,
+)
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 DEFAULT_SIGMA_SHIFT_VIDEO = 12.0
@@ -72,19 +76,13 @@ def time_shift_slope(sigma, from_shift, to_shift):
 
 
 def patchify_video(latent, patch_size=_PATCH_SIZE):
-    b, c, t_full, h_full, w_full = latent.shape
-    pt, ph, pw = patch_size
-    t, h, w = t_full // pt, h_full // ph, w_full // pw
-    x = latent.reshape(b, c, t, pt, h, ph, w, pw)
-    x = torch.einsum("nctrhpwq->nthwcrpq", x)
-    return x.reshape(b * t * h * w, c * pt * ph * pw)
+    return minimax_h3_patchify_video_latent(latent, patch_size=patch_size)
 
 
 def unpatchify_video(rows, t, h, w, c=24, patch_size=_PATCH_SIZE):
-    pt, ph, pw = patch_size
-    x = rows.reshape(-1, t, h, w, c, pt, ph, pw)
-    x = torch.einsum("nthwcrpq->nctrhpwq", x)
-    return x.reshape(-1, c, t * pt, h * ph, w * pw)
+    return minimax_h3_unpatchify_video_tokens(
+        rows, latent_shape=(t, h, w, c), patch_size=patch_size
+    )
 
 
 def pack_audio(latent):

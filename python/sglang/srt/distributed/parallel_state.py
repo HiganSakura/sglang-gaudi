@@ -185,6 +185,56 @@ def inplace_all_reduce(tensor: torch.Tensor, group_name: str) -> None:
     group._all_reduce_in_place(tensor)
 
 
+def _eager_all_reduce_body(tensor: torch.Tensor, group_name: str) -> None:
+    """All-reduce ``tensor`` through the group's *eager* selection.
+
+    :meth:`GroupCoordinator.all_reduce` picks a different collective when
+    ``torch.compiler.is_compiling()`` is true - the ``inplace_all_reduce`` /
+    ``outplace_all_reduce`` custom ops instead of whatever the eager path
+    resolved to - and the two are not bit-identical.  That is why the DeepSeek
+    V4.1 attention output reduce is called through the deprecated
+    ``tensor_model_parallel_all_reduce`` getter: its frame walk is a graph break,
+    and the break is what keeps the reduce out of the capture
+    (``dsv4_backend.py``, ``STEP_LATENCY_NOTES.md`` 6.17).
+
+    Registering this body as a custom op removes the break without moving the
+    arithmetic.  The operator is one opaque node to Dynamo, and its body runs
+    *eagerly* when the graph replays, so ``is_compiling()`` is false inside it
+    and the eager selection - the same one an uncompiled step makes - is what
+    executes.  The in-place schema is the shape every caller needs; a group
+    whose eager path returns a fresh tensor has it copied back, which is exact.
+    """
+    assert group_name in _groups, f"Group {group_name} is not found."
+    group = _groups[group_name]()
+    if group is None:
+        raise ValueError(f"Group {group_name} is destroyed.")
+    reduced = group.all_reduce(tensor)
+    if reduced is not tensor:
+        tensor.copy_(reduced)
+
+
+# Registered through ``torch.library.custom_op``, deliberately not through this
+# module's ``register_custom_op`` helper: that one registers a CUDA-only kernel
+# (`direct_register_custom_op`), and a Gaudi tensor then reaches the bridge's HPU
+# fallback, which forwards to a CPU kernel that does not exist -
+# ``NotImplementedError: Could not run 'sglang::eager_all_reduce' with arguments
+# from the 'CPU' backend``.  A ``custom_op`` operator dispatches on HPU, stays
+# one opaque node to Dynamo, and its body runs *eagerly* at replay (verified on
+# `gaudi-host`: ``is_compiling()`` is false inside it even when the caller is a
+# ``fullgraph=True`` program), which is the property this op exists for.
+#
+# The body stays module-level and named so the host tests can exercise the
+# selection and the copy-back without a device.
+@torch.library.custom_op("custom_op::eager_all_reduce", mutates_args=("tensor",))
+def eager_all_reduce(tensor: torch.Tensor, group_name: str) -> None:
+    _eager_all_reduce_body(tensor, group_name)
+
+
+@eager_all_reduce.register_fake
+def _(tensor: torch.Tensor, group_name: str) -> None:
+    return None
+
+
 @register_custom_op(out_shape="tensor")
 def outplace_all_reduce(
     tensor: torch.Tensor, group_name: str, outplace_all_reduce_method: str
@@ -537,7 +587,9 @@ class GroupCoordinator:
 
         self.hpu_communicator: Optional[HpuCommunicator] = None
         if use_hpu_communicator and self.world_size > 1:
-            self.hpu_communicator = HpuCommunicator(group=self.device_group)
+            self.hpu_communicator = HpuCommunicator(
+                group=self.device_group, is_tp=self.unique_name.startswith("tp:")
+            )
 
         self.xpu_communicator: Optional[XpuCommunicator] = None
         if use_xpu_communicator and self.world_size > 1:
@@ -1327,15 +1379,23 @@ class GroupCoordinator:
         return envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
 
     def all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
-        if _is_npu or _is_cpu:
-            # TODO: add optimized all_gather_into_tensor kernel for cpu
-            self._all_gather_into_tensor(output, input)
-        else:
-            # XPU and CUDA both go through reg_all_gather_into_tensor (custom_op) to
-            # stay opaque to Dynamo. Calling torch.distributed.all_gather_into_tensor
-            # directly causes Dynamo to rewrite it as _c10d_functional.all_gather_into_tensor
-            # + wait_tensor, which invokes sycl_event.wait() and breaks XPU graph capture.
-            reg_all_gather_into_tensor(output, input, group_name=self.unique_name)
+        """Gather ``input`` from every rank into ``output``.
+
+        This used to route XPU and CUDA through ``reg_all_gather_into_tensor``, a
+        custom op that stays opaque to Dynamo so
+        ``torch.distributed.all_gather_into_tensor`` is not rewritten into
+        ``_c10d_functional.all_gather_into_tensor`` + ``wait_tensor``.  **The op is
+        declared ``mutates_args=["output"]``**, and an in-place destination is
+        exactly what the lazy frontend promotes to a graph input it then cannot
+        bind a value for - ``hpu_lazy_tensors.hpp`` attaches ``hpu::control_edge_``
+        to it via ``updateDstDependencies`` and the launch is rejected for the
+        input having no storage (``dsv4/STEP_LATENCY_NOTES.md`` 6.55-6.61).
+
+        HPU is the only backend this tree serves and it runs the lazy frontend, so
+        the branch is gone and the body is called directly.  On a lazy frontend
+        there is no Dynamo rewrite to stay opaque to, which is what the op was for.
+        """
+        self._all_gather_into_tensor(output, input)
 
     def all_gather(
         self,
@@ -1797,7 +1857,9 @@ class GroupCoordinator:
                 continue
 
             # send-allgather: send only a slice, then do allgather.
-            if all_gather_group is not None and tensor.numel() % all_gather_size == 0:
+            # CPU tensors go whole over the metadata group: the device all-gather cannot take them (a two-request
+            # batch made a CPU tensor divisible by the TP size, SERVING_PERFORMANCE.md 457).
+            if all_gather_group is not None and not tensor.is_cpu and tensor.numel() % all_gather_size == 0:
                 tensor = tensor.reshape(all_gather_size, -1)[all_gather_rank]
 
             comm_group = metadata_group if tensor.is_cpu else group
@@ -1810,9 +1872,12 @@ class GroupCoordinator:
         self,
         src: Optional[int] = None,
         all_gather_group: Optional["GroupCoordinator"] = None,
+        buffer_for=None,
     ) -> Optional[Dict[str, Union[torch.Tensor, Any]]]:
         """Recv the input tensor dictionary.
         NOTE: `src` is the local rank of the source rank.
+        ``buffer_for(key, size, dtype, device)`` may return the tensor to receive a device entry into (a persistent
+        buffer), else a fresh one is allocated.
         """
         # Bypass the function if we are using only 1 GPU.
         if not torch.distributed.is_initialized() or self.world_size == 1:
@@ -1834,7 +1899,11 @@ class GroupCoordinator:
         tensor_dict: Dict[str, Any] = {}
         for key, value in recv_metadata_list:
             if isinstance(value, TensorMetadata):
-                tensor = torch.empty(value.size, dtype=value.dtype, device=value.device)
+                tensor = None
+                if buffer_for is not None and all_gather_group is None:
+                    tensor = buffer_for(key, value.size, value.dtype, value.device)
+                if tensor is None:
+                    tensor = torch.empty(value.size, dtype=value.dtype, device=value.device)
                 if tensor.numel() == 0:
                     # Skip broadcasting empty tensors.
                     tensor_dict[key] = tensor
@@ -1843,6 +1912,7 @@ class GroupCoordinator:
                 # send-allgather: send only a slice, then do allgather.
                 use_all_gather = (
                     all_gather_group is not None
+                    and not tensor.is_cpu
                     and tensor.numel() % all_gather_size == 0
                 )
 
@@ -1962,6 +2032,7 @@ class GroupCoordinator:
 
                 use_all_gather = (
                     recv_all_gather_group is not None
+                    and not tensor.is_cpu
                     and tensor.numel() % recv_all_gather_group.world_size == 0
                 )
                 orig_shape = None
@@ -1991,6 +2062,7 @@ class GroupCoordinator:
             send_t = tensor
             if (
                 send_all_gather_group is not None
+                and not send_t.is_cpu
                 and send_t.numel() % send_all_gather_group.world_size == 0
             ):
                 send_t = send_t.reshape(send_all_gather_group.world_size, -1)[
@@ -2219,6 +2291,13 @@ get_tensor_model_parallel_group = get_tp_group
 
 _PP: Optional[GroupCoordinator] = None
 _SELF_PP: Optional[GroupCoordinator] = None
+# The pipeline's ranks again on a communicator of their own, for the device-token hand-off (Gaudi, 490).
+_PP_TOKEN: Optional[GroupCoordinator] = None
+
+
+def get_pp_token_group() -> GroupCoordinator:
+    assert _PP_TOKEN is not None, "the pipeline token group is not initialized"
+    return _PP_TOKEN
 
 
 def get_self_pp_group() -> GroupCoordinator:
@@ -2926,6 +3005,20 @@ def initialize_model_parallel(
             rank_offset=rank_offset,
             max_world_size=max_world_size,
         )
+    # The pipeline's ranks on a second communicator for the device-token hand-off (every rank creates it: new_group
+    # is collective).  Its point-to-point ops order against nothing on the stages' compute streams (490).
+    global _PP_TOKEN
+    if _PP_TOKEN is None and pipeline_model_parallel_size > 1:
+        _PP_TOKEN = init_model_parallel_group(
+            group_ranks,
+            get_world_group().local_rank,
+            backend,
+            use_custom_allreduce=False,
+            group_name="pp_token",
+            recovered_rank=recovered_rank,
+            rank_offset=rank_offset,
+            max_world_size=max_world_size,
+        )
 
     # Validate group widths against the context. Leave disabled groups unset
     # so reading them raises. WORLD was published by distributed initialization.
@@ -3467,7 +3560,9 @@ def _warn_if_called_from_outside(name: str, replacement: str):
     def decorate(fn):
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
-            if name not in _ALREADY_WARNED:
+            # ``sys._getframe`` is a graph break Dynamo cannot resume from, and an exempt caller never lands in
+            # ``_ALREADY_WARNED``, so inside a compiled step every call fell back to eager for the whole frame.
+            if name not in _ALREADY_WARNED and not torch.compiler.is_compiling():
                 caller = sys._getframe(1).f_globals.get("__name__", "")
                 if not caller.startswith(_EXEMPT_CALLERS):
                     _ALREADY_WARNED.add(name)

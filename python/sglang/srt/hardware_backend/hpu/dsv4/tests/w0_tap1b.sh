@@ -1,0 +1,21 @@
+#!/bin/bash
+# Layer taps on the LAST stage (where the stage split put the fault), served configuration otherwise (4 slots, pull on,
+# 2-row warmup), the staggered four-stream probe (second pair after K tokens of the first) at 600 tokens, then the
+# drop-aligned origin analysis on the stage-1 dumps.
+P=/opt/habana-venv/bin/python; cd ~; K=${1:-100}
+D=/data/dsv41-1017/layer-tap; rm -rf $D; mkdir -p $D
+cp ~/boot_pd_decode_pp.sh ~/boot_pd_decode_pp.sh.bak4
+sed -i "/SGLANG_HPU_DSV41_PROXY_DUMP\|SGLANG_HPU_DSV41_LAYER_TAP\|SGLANG_HPU_DSV41_WARMUP_ROWS\|SGLANG_HPU_DSV41_LOGIT_RECORD/d" ~/boot_pd_decode_pp.sh
+sed -i "s#^exec #export SGLANG_HPU_DSV41_LAYER_TAP=$D SGLANG_HPU_DSV41_LAYER_TAP_LAST=1 SGLANG_HPU_DSV41_WARMUP_ROWS=2\nexec #" ~/boot_pd_decode_pp.sh
+grep -oE "max-running-requests [0-9]|MLA_ROWS=[01]|WARMUP_ROWS=[0-9]|LAYER_TAP_LAST=1|DECODE_PULL=[01]" ~/boot_pd_decode_pp.sh | tr "\n" " "; echo
+echo "[$(date +%T)] bring-up (last-stage tap, 4 slots, pull on, warmup 2 rows)"; (timeout 1800 /home/user/pd_up_pp2.sh > /tmp/home/pd_up_tap1.log 2>&1 &)
+for i in $(seq 1 400); do [ "$(grep -ac "fired up" ~/boot_pd_decode.log)" -ge 1 ] && [ "$(grep -ac "fired up" ~/boot_pd_prefill.log)" -ge 1 ] && break; sleep 5; done; sleep 30; echo "[$(date +%T)] ready"
+echo "crashes: $(grep -ac "Scheduler hit" ~/boot_pd_decode.log)"
+$P -I probe/probe_decode_conc.py 30001 4 200 60 > /dev/null 2>&1; rm -f $D/*
+echo "[$(date +%T)] staggered probe K=$K"; timeout 3000 $P -I probe/w0_proxy4stag.py 30001 $K 2>&1 | grep -E "req|mixed|Error" | cut -c1-160
+echo "[$(date +%T)] probe done; tap files: $(ls $D | wc -l)"
+/home/user/probe/stop_server.sh > /dev/null; for p in $(pgrep -f "hpu_state/prox[y].py"); do kill $p; done
+cp ~/boot_pd_decode_pp.sh.bak4 ~/boot_pd_decode_pp.sh
+grep -a "Scheduler hit" -A40 ~/boot_pd_decode.log | grep -aE "File \"/home|Error" | tail -3 | cut -c1-160
+echo "== origins on stage 1 (ana8, pp1 files)"; PYTHONPATH=/opt/sglang/python $P probe/w0_tap_ana8.py $D pp1_tp0 2>&1 | grep -v "^Calling" | tail -12 | cut -c1-230
+echo TAP1B_DONE

@@ -45,8 +45,18 @@ def _default_tree_cache_sanity_check() -> bool:
 class EnvField:
     _allow_set_name = True
 
+    # ``callable(self.default)`` is a *graph break* inside a capture: Dynamo
+    # refuses the builtin ``callable`` with a descriptor-valued argument
+    # ("Failed to trace builtin operator `callable` with argument types
+    # ['<unknown type>']"), which is the ``environ.py:65`` row of
+    # ``dsv4/STEP_LATENCY_NOTES.md`` 6.29 - reached from
+    # ``deepseek_v4.py:3963 _run_moe_ffn_dp_sync``.  Deciding it once, here,
+    # keeps the same value and makes the read a guard instead of a break.
+    _default_is_callable: bool = False
+
     def __init__(self, default: Any, secret: bool = False):
         self.default = default
+        self._default_is_callable = callable(default)
         # NOTE: environ can only accept str values, so we need a flag to indicate
         # whether the env var is explicitly set to None.
         self._set_to_none = False
@@ -62,7 +72,7 @@ class EnvField:
     def _resolve_default(self) -> Any:
         # Support a callable default for lazily/platform-computed defaults
         # (e.g. EnvBool(_default_hip)); evaluated only when the env is unset.
-        return self.default() if callable(self.default) else self.default
+        return self.default() if self._default_is_callable else self.default
 
     def get(self) -> Any:
         value = os.getenv(self.name)
@@ -504,6 +514,223 @@ class Envs:
     # Timing probe: run the swap-in fully but skip the host->device KV bytes,
     # measuring the "IO is free" floor. GARBAGE OUTPUT -- benchmarking only.
     SGLANG_DEBUG_HISPARSE_SKIP_IO = EnvBool(False)
+    # Gaudi DSV4.1: comma-separated layer counts. Once, mid-generation, capture a
+    # throwaway HPU graph over the first N decoder layers and time its replay, to
+    # tell a fixed per-graph launch cost apart from a per-node one. GARBAGE OUTPUT
+    # after it fires -- benchmarking only.
+    SGLANG_DEBUG_HPU_DSV4_REPLAY_SCALING = EnvStr(None)
+    # Gaudi MXFP4 routed experts: how this rank tells the operator which experts
+    # it owns. 0 masks off-rank slots to a zero-weighted expert 0 and computes
+    # them anyway (today's default); 1 and 2 pass global ids with a per-rank
+    # experts_min/experts_max window. See hardware_backend/hpu/ep_window.py.
+    # Compile a Gaudi model's prefill graphs (every bucket, hardware_backend/hpu/prefill_warm.py) before serving.
+    SGLANG_HPU_PREFILL_WARM = EnvBool(True)
+    SGLANG_HPU_MOE_EXPERT_WINDOW = EnvInt(0)
+    # Gaudi lazy collectives: all-reduce a contiguous copy when the tensor is a
+    # view, then copy back. An in-place lazy collective on a view makes the
+    # bridge emit a StepMarker first (habana_lazy/view_utils.cpp:731), and under
+    # graph capture every marker ends a SingleHPUGraph -- the captured decode
+    # graph is replayed as a sequence of those at ~209 us each
+    # (STEP_LATENCY_NOTES.md 6.336, 6.337).
+    SGLANG_HPU_ALL_REDUCE_CONTIGUOUS = EnvBool(False)
+    # Gaudi lazy collectives: issue the all-reduce with async_op=True and drop
+    # the handle, so ProcessGroupLazyHCCL::WorkLazy::wait does not run and does
+    # not emit its StepMarker. With PT_HPU_ENABLE_LAZY_COLLECTIVES=1 the graph
+    # orders the collective against its consumer (STEP_LATENCY_NOTES.md 6.338).
+    SGLANG_HPU_ALL_REDUCE_NOWAIT = EnvBool(False)
+    # Gaudi: run HPU aten::cat/stack as slice writes into one buffer. 1Cat's
+    # libSynapse build rejects a dim-0 concat once an inner-axis concat has
+    # compiled (SERVING_PERFORMANCE.md 387); needed to serve on that runtime.
+    SGLANG_HPU_CAT_AS_SLICE_WRITES = EnvBool(False)
+    # Gaudi Qwen3.8: directory of the built flashinfer_gaudi libraries (the op module and the kernel database that
+    # GC_KERNEL_PATH must name); hardware_backend/hpu/gdn_native.py fails closed without it.
+    SGLANG_HPU_QWEN38_NATIVE_DIR = EnvStr(None)
+    # Gaudi Qwen3.8: directory of the recipes rust/sglang-hpu-moe's qwen_aot compiled ahead of time (with its
+    # manifest.json); set, decode and prefill run them (hardware_backend/hpu/aot_model.py) and never compile.
+    SGLANG_HPU_QWEN38_AOT_DIR = EnvStr(None)
+    # Gaudi step programs (hardware_backend/hpu/dsv4/program_store.py): the directory a boot loads its decode
+    # programs from and saves new ones to; unset, DeepSeek-V4.1 keeps them under its checkpoint's rank cache.
+    SGLANG_HPU_PROGRAM_DIR = EnvStr(None)
+    # Gaudi TP2: path to 1Cat's tp2_fused_ar_norm_bridge.so. TP all-reduces
+    # within HCL's direct limit become a native peer exchange + add
+    # (hardware_backend/hpu/hpu_bridge.py). Needs 1Cat's Synapse/HCL pair.
+    SGLANG_HPU_TP2_BRIDGE = EnvStr(None)
+    # Gaudi DSV4.1: convert the prepared K128 expert planes to 1Cat's N256 layout
+    # with FP8 channel scales while loading (dsv4/n256_prepare.py).
+    SGLANG_HPU_DSV41_N256_AT_LOAD = EnvBool(False)
+    # Gaudi DSV4.1: embed the decode step's tokens inside the compiled
+    # whole-step program (capture.embed_in_step).
+    SGLANG_HPU_DSV41_EMBED_IN_STEP = EnvBool(False)
+    # Gaudi DSV4.1: the last PP stage's greedy head (final mHC combine, norm,
+    # vocab-shard projection, TP candidate exchange) inside the compiled
+    # decode step (dsv4/step_head.py).
+    SGLANG_HPU_DSV41_HEAD_IN_STEP = EnvBool(False)
+    # Gaudi: decode KV slots from a host mirror of each request's last slots
+    # (hardware_backend/hpu/decode_slots.py).
+    SGLANG_HPU_HOST_DECODE_SLOTS = EnvBool(False)
+    # Gaudi DSV4.1: MoE routing through 1Cat's native gate and fused top-6
+    # operators (hardware_backend/hpu/dsv4/router.py).
+    SGLANG_HPU_DSV41_NATIVE_ROUTER = EnvBool(False)
+    # Gaudi DSV4.1: steps of up to this many rows route through the native router and run the fused decode expert
+    # operator in one call; larger tiles keep the generic routing and the token-major operator (SERVING_PERFORMANCE.md
+    # 510).  1 is the single-row decode only.
+    SGLANG_HPU_DSV41_NATIVE_ROUTER_ROWS = EnvInt(1)
+    # Gaudi DSV4.1: RMSNorm through the native attention-norm kernel, whose per-row reduction order does not depend
+    # on the call's row count, unlike the compiled torch composite (hardware_backend/hpu/dsv4/rms_norm.py, 513).
+    SGLANG_HPU_DSV41_NATIVE_RMS_NORM = EnvBool(False)
+    # Gaudi DSV4.1: a multi-row decode step runs the compressed layers' MLA for all rows in one native op
+    # (custom_deepseek_v41_mla_mme_rows_gaudi2) instead of one per row (SERVING_PERFORMANCE.md 515).
+    SGLANG_HPU_DSV41_MLA_ROWS = EnvBool(False)
+    # Gaudi DSV4.1 DP-X: how much of the 307 GB expert set this card keeps resident, in GB.  0 leaves the expert
+    # cache off; the shipped default is 64 GB, because the DP-X layout is meant to run with a cache and 0 would make
+    # the substitution flags below inert.  The plan's arithmetic (72 GB, 3600 pages, 23% of the set) is in
+    # SERVING_PERFORMANCE.md 519; 64 leaves a little more room for the KV pool.  Read only when
+    # SGLANG_HPU_DSV41_DP_SIZE > 1, so the TP2 x PP2 path is unaffected either way.
+    SGLANG_HPU_DSV41_EXPERT_RESIDENT_GB = EnvFloat(64.0)
+    # Gaudi DSV4.1 DP-X: which set the expert cache holds.  "lfu" with a decay keeps the experts a *layer actually routes to*
+    # and lets them age out, which is the only lever on the true-expert rate; "lru" keeps whatever was touched last, which
+    # follows the request order instead of the routing (SERVING_PERFORMANCE.md 634).
+    SGLANG_HPU_DSV41_EXPERT_POLICY = EnvStr("lru")
+    # Gaudi DSV4.1 DP-X: age decay of the "lfu" policy's per-expert access count, per clock tick.
+    # A use is worth 1/(1 + decay * age) with age in fetches, so 1/128 makes a count from ~128 fetches ago worth half a fresh
+    # one: fast enough to track a change of routing, slow enough not to churn on a single step.
+    SGLANG_HPU_DSV41_EXPERT_DECAY = EnvFloat(0.0)
+    # EXPERT_RESIDENCY_PLAN.md section 4: how far a resident expert's gate may be from the selected one for the substitution to
+    # be acceptable (0 = exact routing, so every non-resident selection is fetched), and a bonus for resident experts so a
+    # near-tie goes to the card's hot set.  These are the knobs that trade a page-in for a bounded change of mixture.
+    # The prefill tile the prepared operator runs on.  The tile is what sizes the decode-weight workspace (routed rows x ~70 MB:
+    # 54.4 GB at 128 rows), and that workspace is what bounded the expert pool - a 24 GB or 32 GB pool died in
+    # `PT_SYNHELPER workspace Allocation ... failed` (SERVING_PERFORMANCE.md 603-605).  Halving the tile halves the workspace and
+    # buys the pool the difference (636).
+    SGLANG_HPU_DSV41_MOE_TILE_TOKENS = EnvInt(128)
+    SGLANG_HPU_DSV41_SUBSTITUTION_MARGIN = EnvFloat(0.0)
+    SGLANG_HPU_DSV41_SUBSTITUTION_BIAS = EnvFloat(0.0)
+    # How many of the top-k slots the residency substitution may touch; 0 is all of them.  An experiment switch: the recipe
+    # containing the substitution fails `synGraphCompile` with the generic `synFail`, and its size is the variable left to
+    # bisect (SERVING_PERFORMANCE.md 655).
+    SGLANG_HPU_DSV41_SUBSTITUTION_SLOTS = EnvInt(0)
+    # Gaudi DSV4.1 DP-X: the prefix-affinity dispatcher's memory - how many distinct prefixes it remembers, and
+    # how many leading tokens identify one.  The default prefix is one 128-token state page, the unit the radix tree
+    # and the SWA store share, so a match is a match on a page the replica can actually reuse.
+    SGLANG_HPU_DSV41_AFFINITY_CAPACITY = EnvInt(4096)
+    SGLANG_HPU_DSV41_AFFINITY_PREFIX_TOKENS = EnvInt(128)
+    # Gaudi DSV4.1 DP-X: the directory each card publishes its status into (host_tier.write_status), read by the
+    # proxy's /dsv41/status page and by the EXPERT_AWARE load balancer's true-expert rates.
+    SGLANG_HPU_DSV41_STATUS_DIR = EnvStr(None)
+    #: How many steps between status publishes; 1 publishes every step, which is what an interactive page wants.
+    SGLANG_HPU_DSV41_STATUS_EVERY = EnvInt(8)
+    # Gaudi DSV4.1 DP-X: the number of independent replicas, 1..8, one card each.  The layout is validated in
+    # devtools/hpu/launch.py:validate_gaudi_server_args; there is no card-to-card traffic in this layout.
+    SGLANG_HPU_DSV41_DP_SIZE = EnvInt(1)
+    # Gaudi DSV4.1 diagnostic: a directory; the last stage records every decode step's greedy token and the local
+    # shard's top-2 logits per row (SERVING_PERFORMANCE.md 517, implemented in 518), without touching the first stage's step.
+    SGLANG_HPU_DSV41_LOGIT_RECORD = EnvStr(None)
+    # Gaudi DSV4.1 diagnostic: with SGLANG_HPU_DSV41_LAYER_TAP, dump the last stage's layers instead of the first's.
+    SGLANG_HPU_DSV41_LAYER_TAP_LAST = EnvBool(False)
+    # Gaudi DSV4.1 diagnostic: "lo,hi" - dump a tapped decode step only when a row's seq_len lies in [lo, hi].
+    SGLANG_HPU_DSV41_LAYER_TAP_WINDOW = EnvStr(None)
+    # Gaudi PP diagnostic: a directory; the last stage saves every decode step's received proxy rows there with the
+    # batch's request ids and sequence lengths, to place a one-row / multi-row difference in a stage (511).
+    SGLANG_HPU_DSV41_PROXY_DUMP = EnvStr(None)
+    # Gaudi PP diagnostic: a directory; every decode step writes each stage layer's output rows into a fixed buffer
+    # inside the step, and the first stage saves them there after the step, with the batch's request ids (511).
+    SGLANG_HPU_DSV41_LAYER_TAP = EnvStr(None)
+    # Gaudi DSV4.1 expert fitting: a directory; DP rank 0 saves every prefill MoE tile's gathered input rows with their
+    # top-k expert ids and weights there, per layer (dsv4/expert_capture.py), as calibration data for refitting experts.
+    SGLANG_HPU_DSV41_EXPERT_CAPTURE = EnvStr(None)
+    # Gaudi DSV4.1: wq_b / wo_a / wo_b as 1Cat's per-channel FP8 sidecars
+    # (hardware_backend/hpu/dsv4/attention_fp8.py).
+    SGLANG_HPU_DSV41_ATTN_FP8 = EnvBool(False)
+    # Gaudi DSV4.1: TP-reduce the decode step's engram rows inside the
+    # compiled whole-step program (capture.engram_reduce_in_step).
+    SGLANG_HPU_DSV41_ENGRAM_REDUCE_IN_STEP = EnvBool(False)
+    # Gaudi: period of the keep-warm host-to-device copy, in microseconds;
+    # 0 disables it (hardware_backend/hpu/keep_warm.py).
+    SGLANG_HPU_KEEP_WARM_US = EnvInt(0)
+    # Gaudi PP: the first stage launches a decode step before its input token
+    # reaches the host (hardware_backend/hpu/decode_pull.py).
+    SGLANG_HPU_PP_DECODE_PULL = EnvBool(False)
+    # Gaudi PP: the device token crosses the stages on its own HCCL communicator, so its send never sits on the
+    # stream the last stage's collectives use (SERVING_PERFORMANCE.md 490).
+    SGLANG_HPU_PP_TOKEN_GROUP = EnvBool(False)
+    # Gaudi PP: admit new requests only in microbatch 0, so all running requests decode as one batch and the
+    # working rows never alternate between microbatches (SERVING_PERFORMANCE.md 476, 493).
+    SGLANG_HPU_PP_SINGLE_BATCH = EnvBool(False)
+    # Gaudi PD split: a pipeline-parallel decode instance runs the PP loop (``event_loop_pp``: single batch, decode
+    # pull) with the handover admission, instead of the stock disaggregated decode loop (SERVING_PERFORMANCE.md 509).
+    SGLANG_HPU_PD_DECODE_PP_LOOP = EnvBool(False)
+    # Gaudi PP: the scheduler process's GIL switch interval in microseconds; 0 keeps Python's 5 ms
+    # (SERVING_PERFORMANCE.md 495).
+    SGLANG_HPU_SCHED_SWITCH_INTERVAL_US = EnvInt(0)
+    # Gaudi PP: write both stages' device events on one clock to this path ({rank} expands), a diagnostic
+    # (hardware_backend/hpu/dsv4/device_clock.py, SERVING_PERFORMANCE.md 500).
+    SGLANG_HPU_DSV41_DEVICE_CLOCK = EnvStr(None)
+    # Gaudi DSV4.1: a decode step's search bucket is at least this many tokens' bucket (0 = the 512 minimum), so
+    # contexts under it share one captured decode graph (SERVING_PERFORMANCE.md 503).
+    SGLANG_HPU_DSV41_DECODE_SEARCH_FLOOR = EnvInt(0)
+    # Gaudi DSV4.1: a decode step stages its SWA rows in a small buffer and one copy after the step writes them to
+    # the SWA row store; written inside the step, the store (~427 MB a stage) is copied whole at the step's end
+    # (SERVING_PERFORMANCE.md 504).
+    SGLANG_HPU_DSV41_SWA_STORE_AFTER_STEP = EnvBool(False)
+    # Gaudi DSV4.1: the last stage's step head also samples (temperature, top-k up to 510, top-p, min-p) inside the
+    # compiled step, exactly, for batches whose sampled rows all set such a top-k (dsv4/step_head.py,
+    # SERVING_PERFORMANCE.md 506).
+    SGLANG_HPU_DSV41_SAMPLE_IN_STEP = EnvBool(False)
+    # Gaudi DSV4.1: engram decode rows from 1Cat's device producer
+    # (hardware_backend/hpu/dsv4/device_engram.py).
+    SGLANG_HPU_DSV41_DEVICE_ENGRAM = EnvBool(False)
+    # Gaudi DSV4.1: row buckets (comma-separated) an extend chunk is padded to
+    # for the static prefill program; empty disables padding
+    # (hardware_backend/hpu/dsv4/capture.prefill_pad_rows).
+    SGLANG_HPU_DSV4_PREFILL_PAD = EnvTuple(())
+    # Gaudi DSV4.1 debug: at each request's first decode step, export its per-request attention state to host, reset
+    # the device state and import it back - the handover a prefill/decode split needs, checked in one server.
+    SGLANG_HPU_DSV4_DEBUG_STATE_ROUNDTRIP = EnvBool(False)
+    # Log the SGLang SWA slots a prefill chunk stores its SWA rows under and the slots a prefix restore gathers.
+    SGLANG_HPU_DSV4_DEBUG_SWA_STORE = EnvBool(False)
+    # Append one JSON line a forward to this file: a fingerprint of the running request's whole attention state as the
+    # previous step left it.  Two runs' files (slots on and off, or two scripts) diffed step by step name the tensor
+    # that first differs instead of one more guess (SERVING_PERFORMANCE.md 462).
+    SGLANG_HPU_DSV4_DEBUG_STATE_FINGERPRINT = EnvStr(None)
+    # Gaudi DSV4.1: keep the one-request attention state even when the server admits several requests.  A control for
+    # the drift of section 462: with the slots off but ``--max-running-requests`` above one, a difference that
+    # survives is the scheduler's, not the slot machinery's.
+    SGLANG_HPU_DSV41_SLOTS = EnvBool(True)
+    # Append one JSON line a layer a decode forward to this file: the layer's output statistics.  Two builds' files
+    # compared by (forward, layer) name the first layer whose output leaves the other build's, which separates "one
+    # layer reads the wrong bytes" from "every layer rounds differently" (SERVING_PERFORMANCE.md 463).
+    SGLANG_HPU_DSV4_DEBUG_LAYER_OUT = EnvStr(None)
+    # Append one JSON line per extend to this file: the engram hash ids' per-token digests, their positions and the
+    # history rows the hash was seeded from (the prefix-hit comparison of SERVING_PERFORMANCE.md 485).
+    SGLANG_HPU_DSV4_DEBUG_ENGRAM_HASH = EnvStr(None)
+    # Gaudi DSV4.1 prefill/decode split (``--disaggregation-transfer-backend hpu_state``): the host directory the
+    # prefill ranks write each request's attention state to and the decode ranks read it from.
+    SGLANG_HPU_PD_STATE_DIR = EnvStr("/dev/shm/sglang-hpu-pd")
+    # Handover files older than this many seconds are a crashed peer's; each rank removes its own at startup.
+    SGLANG_HPU_PD_STATE_TTL = EnvInt(3600)
+    SGLANG_HPU_DSV41_PREFILL_FULL_SEARCH = EnvBool(False)
+    # Gaudi DSV4.1: a prefill MoE of at least this many rows groups its
+    # routes by expert (hardware_backend/hpu/dsv4/grouped_prefill.py); 0 is off.
+    SGLANG_HPU_DSV41_PREFILL_GROUPED_ROWS = EnvInt(0)
+    # Gaudi DSV4.1: split mHC consumers of TP exchanges so their residual-only
+    # work overlaps the exchange (hardware_backend/hpu/dsv4/mhc_overlap.py).
+    SGLANG_HPU_DSV41_TP_MHC_OVERLAP = EnvBool(False)
+    # Gaudi DSV4.1: prefill sparse MLA as matrix-engine BMMs over gathered rows
+    # (hardware_backend/hpu/dsv4/prefill.sparse_prefill_mla).
+    SGLANG_HPU_DSV41_PREFILL_MLA_BMM = EnvBool(False)
+    # Gaudi DSV4.1: native index-key decode and scoring for prefill selection
+    # tiles (hardware_backend/hpu/dsv4/attention.py _scores).
+    SGLANG_HPU_DSV41_PREFILL_INDEX_NATIVE = EnvBool(False)
+    # Gaudi DSV4.1: prefill reindex layers read one shared score table instead
+    # of gathering keys per query (hardware_backend/hpu/dsv4/attention.py).
+    SGLANG_HPU_DSV41_PREFILL_SHARED_REINDEX = EnvBool(False)
+    # Gaudi PP: one line per stage hand-off - device token, proxy, tensor dict
+    # (hardware_backend/hpu/decode_pull.py).
+    SGLANG_DEBUG_HPU_PP_TRACE = EnvBool(False)
+    # Gaudi DSV4.1: count the mark_steps inside one decode-graph capture and
+    # name their call sites. Each becomes a device submission at replay
+    # (STEP_LATENCY_NOTES.md 6.309).
+    SGLANG_DEBUG_HPU_DSV4_MARK_STEP_CENSUS = EnvBool(False)
     # Master switch for all async-asserted invariant probes (NaN, Inf, OOB,
     # page alignment). Off in prod; tests turn it on to fail-fast on
     # numerical / index violations instead of getting silent NaN cascades.
@@ -1541,6 +1768,20 @@ class Envs:
     # anonymous mapping per rank holding only its rows, gathered with the
     # all-reduce, and the only layout that gets huge pages without shmem THP.
     SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT = EnvStr("shared")
+    # Gaudi DSV4.1: the file the engram table service published (hardware_backend/hpu/dsv4/engram_service.py).  The
+    # ranks map the tables from its sealed memfds instead of copying them from the raw checkpoint at every boot
+    # (SERVING_PERFORMANCE.md 487).
+    SGLANG_HPU_DSV41_ENGRAM_SERVICE = EnvStr(None)
+    # Gaudi DSV4.1: the directory of the per-rank dense parameter caches the prepared loader writes once and streams
+    # at later boots (default ``<prepared dir>/rank-cache``; SERVING_PERFORMANCE.md 487).
+    SGLANG_HPU_DSV41_RANK_CACHE = EnvStr(None)
+    # Gaudi DSV4.1: the decode_rows warmup captures only the decode plans up to this many rows (default: 1, 2 and
+    # max_running_requests); a development boot sets 1 and the other plans prepare on first use.
+    SGLANG_HPU_DSV41_WARMUP_ROWS = EnvStr(None)
+    # Gaudi DSV4.1: prompt lengths (csv) the prefill_lengths warmup runs at boot, one fresh prompt each, so the padded
+    # prefill program of every (row bucket, search bucket) they end in compiles before serving (warm_prefill.py's
+    # lengths; a disaggregated prefill instance warms itself this way, SERVING_PERFORMANCE.md 513).
+    SGLANG_HPU_DSV41_WARMUP_PREFILL_LENGTHS = EnvStr(None)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)

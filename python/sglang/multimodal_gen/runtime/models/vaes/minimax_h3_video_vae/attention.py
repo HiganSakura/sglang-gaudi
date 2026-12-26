@@ -25,6 +25,8 @@ _FORCE_ROCM_MATH_SDPA = current_platform.is_rocm() and "gfx95" in str(
 
 
 def _sdpa_attention(query, key, value):
+    if query.device.type == "hpu":
+        return _hpu_fused_sdpa(query, key, value)
     context = sdpa_kernel([SDPBackend.MATH]) if _FORCE_ROCM_MATH_SDPA else nullcontext()
     with context:
         return F.scaled_dot_product_attention(
@@ -33,6 +35,25 @@ def _sdpa_attention(query, key, value):
             value.transpose(1, 2),
             dropout_p=0.0,
         ).transpose(1, 2)
+
+
+def _hpu_fused_sdpa(query, key, value):
+    """Habana's fused SDPA (exact softmax, recompute) over [B, S, H, D]: F.scaled_dot_product_attention's HPU
+    eager path ran ~5x slower on the decoder's 28-tile batches."""
+    from habana_frameworks.torch.hpex.kernels import FusedSDPA
+
+    out = FusedSDPA.apply(
+        query.transpose(1, 2).contiguous(),
+        key.transpose(1, 2).contiguous(),
+        value.transpose(1, 2).contiguous(),
+        None,
+        0.0,
+        False,
+        None,
+        "None",
+        True,
+    )
+    return out.transpose(1, 2)
 
 
 def _vit_norm_input(module, hidden_states):

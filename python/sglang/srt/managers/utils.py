@@ -22,6 +22,36 @@ from sglang.srt.runtime_context import get_spec, max_speculative_num_draft_token
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.state_capturer.base import TopkCaptureOutput
 from sglang.srt.utils.common import async_d2h as _async_d2h
+from sglang.srt.utils.common import is_hpu
+
+_is_hpu = is_hpu()
+_HPU_COPY_STREAM = None
+
+
+def _hpu_copy_stream():
+    """The stream the results' device-to-host copies run on once the step has ended: never the forward stream."""
+    global _HPU_COPY_STREAM
+    if _HPU_COPY_STREAM is None:
+        _HPU_COPY_STREAM = torch.hpu.Stream()
+    return _HPU_COPY_STREAM
+
+
+def pin_hpu_copy_stream(reserved: int, replacement: int) -> None:
+    """Create the result copy stream off the PDMA queues ``reserved`` names, on ``replacement`` if offered them (the dsv4
+    one-card host exchange keeps one for itself: a result copy ordered after a step must not hold it while that step
+    waits for the exchange)."""
+    import ctypes
+    import os
+
+    global _HPU_COPY_STREAM
+    if _HPU_COPY_STREAM is not None:
+        raise RuntimeError("the HPU result copy stream already exists; its queue was not chosen")
+    # The bridge (3rdparty/gaudi-pytorch-bridge, device.cpp) exports it; RTLD_NOLOAD finds the copy torch loaded.
+    backend = ctypes.CDLL("libhabana_pytorch_backend.so", mode=os.RTLD_NOLOAD | os.RTLD_NOW)
+    backend.hpu_reserve_stream_affinity.argtypes = [ctypes.c_uint64, ctypes.c_uint64]
+    backend.hpu_reserve_stream_affinity(reserved, replacement)
+    _hpu_copy_stream()
+
 
 if TYPE_CHECKING:
     from sglang.srt.managers.auxiliary_output import HostAuxiliaryOutput
@@ -73,6 +103,8 @@ class GenerationBatchResult:
 
     # For overlap scheduling
     copy_done: Optional[torch.cuda.Event] = None
+    # HPU: the copy's arguments, held until the step has ended on the host's clock (``wait_host_copy``).
+    deferred_host_copy: Optional[tuple] = None
     delay_sample_func: Optional[callable] = None
     future_indices: Optional[torch.Tensor] = None
     speculative_num_draft_tokens: Optional[int] = None
@@ -156,44 +188,82 @@ class GenerationBatchResult:
         Only the tensors which are needed for processing results are copied,
         e.g., next_token_ids, logits outputs
         """
+        if _is_hpu:
+            # A copy queued on the forward stream behind the running step holds the card's DMA engine until the
+            # step ends; a step that waits for the host (the dsv4 one-card expert exchange) then deadlocks with it.
+            # So ``copy_done`` marks the step's end and the copy itself waits for ``wait_host_copy``.
+            self.deferred_host_copy = (return_logprob, return_hidden_states)
+            if self.copy_done is not None:
+                self.copy_done.record()
+            return
+        self._copy_to_cpu_now(return_logprob, return_hidden_states)
+
+    def wait_host_copy(self) -> None:
+        """Block until the result is on the host: the step's end, then (HPU) the copy on the copy stream."""
+        if self.copy_done is not None:
+            self.copy_done.synchronize()
+        if self.deferred_host_copy is not None:
+            args, self.deferred_host_copy = self.deferred_host_copy, None
+            # On a stream of its own, the bridge's copy waits for the tensors it reads, not for the step launched
+            # after this one.
+            with torch.hpu.stream(_hpu_copy_stream()):
+                self._copy_to_cpu_now(*args)
+                torch.hpu.current_stream().synchronize()
+
+    def _copy_to_cpu_now(self, return_logprob: bool, return_hidden_states: bool = True, copy=_async_d2h):
         if return_logprob:
             if self.logits_output.next_token_logprobs is not None:
-                self.logits_output.next_token_logprobs = _async_d2h(
+                self.logits_output.next_token_logprobs = copy(
                     self.logits_output.next_token_logprobs
                 )
             if self.logits_output.input_token_logprobs is not None:
-                self.logits_output.input_token_logprobs = _async_d2h(
+                self.logits_output.input_token_logprobs = copy(
                     self.logits_output.input_token_logprobs
                 )
             if self.logits_output.next_token_top_logprobs_val is not None:
                 self.logits_output.next_token_top_logprobs_val = [
-                    _async_d2h(v) if torch.is_tensor(v) else v
+                    copy(v) if torch.is_tensor(v) else v
                     for v in self.logits_output.next_token_top_logprobs_val
                 ]
             if self.logits_output.next_token_top_logprobs_idx is not None:
                 self.logits_output.next_token_top_logprobs_idx = [
-                    _async_d2h(x) if torch.is_tensor(x) else x
+                    copy(x) if torch.is_tensor(x) else x
                     for x in self.logits_output.next_token_top_logprobs_idx
                 ]
             if self.logits_output.next_token_token_ids_logprobs_val is not None:
                 self.logits_output.next_token_token_ids_logprobs_val = [
-                    _async_d2h(v) if torch.is_tensor(v) else v
+                    copy(v) if torch.is_tensor(v) else v
                     for v in self.logits_output.next_token_token_ids_logprobs_val
                 ]
         if return_hidden_states and self.logits_output.hidden_states is not None:
-            self.logits_output.hidden_states = _async_d2h(
+            self.logits_output.hidden_states = copy(
                 self.logits_output.hidden_states
             )
-        self.next_token_ids = _async_d2h(self.next_token_ids)
+        import os as _lo
+
+        if _lo.environ.get("SGLANG_HPU_DSV41_PROBE"):
+            for _n in ("next_token_ids", "accept_lens", "block_accept_lens", "cap_lens"):
+                _v = getattr(self, _n, None)
+                if isinstance(_v, torch.Tensor):
+                    print(
+                        "DSV4_LENS %s shape=%r dtype=%r contig=%r stride=%r"
+                        % (_n, tuple(_v.shape), _v.dtype, _v.is_contiguous(),
+                           tuple(_v.stride())),
+                        flush=True,
+                    )
+                elif _v is not None:
+                    print("DSV4_LENS %s non_tensor=%r" % (_n, type(_v).__name__),
+                          flush=True)
+        self.next_token_ids = copy(self.next_token_ids)
 
         if self.accept_lens is not None:
-            self.accept_lens = _async_d2h(self.accept_lens)
+            self.accept_lens = copy(self.accept_lens)
 
         if self.block_accept_lens is not None:
-            self.block_accept_lens = _async_d2h(self.block_accept_lens)
+            self.block_accept_lens = copy(self.block_accept_lens)
 
         if self.cap_lens is not None:
-            self.cap_lens = _async_d2h(self.cap_lens)
+            self.cap_lens = copy(self.cap_lens)
 
         # Sub-objects only declare their device fields; the single copy+safety
         # primitive (_async_d2h: pinned D2H + record_stream) is injected here so
@@ -203,25 +273,67 @@ class GenerationBatchResult:
             if self.logits_output is not None
             else None
         )
-        for holder in (
-            sampling_mask_output,
-            self.routed_experts_output,
-            self.indexer_topk_output,
-            self.expert_distribution_metrics,
+        import os as _o
+
+        _probe = _o.environ.get("SGLANG_HPU_DSV41_PROBE")
+        for _name, holder in (
+            ("sampling_mask_output", sampling_mask_output),
+            ("routed_experts_output", self.routed_experts_output),
+            ("indexer_topk_output", self.indexer_topk_output),
+            ("expert_distribution_metrics", self.expert_distribution_metrics),
         ):
             if holder is not None:
+                if _probe:
+                    print(
+                        "DSV4_HOLDER %s type=%r fields=%r"
+                        % (_name, type(holder).__name__,
+                           list(getattr(holder, "__struct_fields__", ()) or ())),
+                        flush=True,
+                    )
+                    for _f in list(getattr(holder, "__struct_fields__", ()) or ()):
+                        _v = getattr(holder, _f, None)
+                        if isinstance(_v, torch.Tensor):
+                            print(
+                                "DSV4_HOLDER   %s.%s shape=%r contig=%r"
+                                % (_name, _f, tuple(_v.shape), _v.is_contiguous()),
+                                flush=True,
+                            )
                 holder.map_device_tensors(_async_d2h)
 
-        self.copy_auxiliary_output_to_cpu()
+        self.copy_auxiliary_output_to_cpu(copy)
 
-        self.copy_done.record()
+        if self.copy_done is not None:
+            self.copy_done.record()
 
-    def copy_auxiliary_output_to_cpu(self) -> None:
+    def copy_auxiliary_output_to_cpu(self, copy=_async_d2h) -> None:
         if self.logits_output is None or self.auxiliary_host_output is not None:
             return
         device_output = self.logits_output.auxiliary_device_output
         if device_output is not None:
-            self.auxiliary_host_output = device_output.copy_to_host(_async_d2h)
+            import os as _o
+
+            if _o.environ.get("SGLANG_HPU_DSV41_PROBE"):
+                _fields = list(getattr(device_output, "__struct_fields__", ()) or ())
+                if not _fields:
+                    try:
+                        _fields = [k for k in vars(device_output)]
+                    except TypeError:
+                        _fields = []
+                print(
+                    "DSV4_AUX type=%r fields=%r"
+                    % (type(device_output).__name__, _fields),
+                    flush=True,
+                )
+                for _f in _fields:
+                    _v = getattr(device_output, _f, None)
+                    if isinstance(_v, torch.Tensor):
+                        print(
+                            "DSV4_AUX  %s shape=%r contig=%r stride=%r"
+                            % (_f, tuple(_v.shape), _v.is_contiguous(),
+                               tuple(_v.stride())),
+                            flush=True,
+                        )
+            self.auxiliary_host_output = device_output.copy_to_host(copy)
             self.logits_output.auxiliary_device_output = None
 
     @classmethod
@@ -377,6 +489,11 @@ class EmbeddingBatchResult:
     pooled_hidden_states: Optional[torch.Tensor] = None
     copy_done: Optional[torch.cuda.Event] = None
     can_run_cuda_graph: bool = False
+
+    def wait_host_copy(self) -> None:
+        """Block until the embeddings are on the host."""
+        if self.copy_done is not None:
+            self.copy_done.synchronize()
 
     @torch.profiler.record_function("copy_embedding_to_cpu")
     def copy_to_cpu(self):

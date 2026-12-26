@@ -20,6 +20,15 @@ def _rank(tensor: torch.Tensor, name: str, rank: int) -> None:
         raise ValueError(f"{name} must be rank {rank}, got shape={list(tensor.shape)}")
 
 
+def _swap_middle(tensor: torch.Tensor, shape: tuple[int, ...]) -> torch.Tensor:
+    """View ``tensor`` as rank-4 ``shape`` and swap its two middle dims, materialized.
+
+    Gaudi (Synapse 1.24 eager) mis-copies a rank-8 permute of the 2-D DiT rows
+    (every element wrong), while rank-4 middle-dim swaps of the same data are exact.
+    """
+    return tensor.reshape(shape).transpose(1, 2).contiguous()
+
+
 def minimax_h3_patchify_video_latent(
     latent: torch.Tensor,
     *,
@@ -36,9 +45,11 @@ def minimax_h3_patchify_video_latent(
             f"shape={list(latent.shape)}, patch_size={[pt, ph, pw]}"
         )
     t, h, w = full_t // pt, full_h // ph, full_w // pw
-    packed = latent.reshape(batch, channel, t, pt, h, ph, w, pw)
-    packed = torch.einsum("nctrhpwq->nthwcrpq", packed)
-    return packed.reshape(batch * t * h * w, channel * pt * ph * pw).contiguous()
+    # n c t r h p w q -> n t h w c r p q as rank-4 middle-dim swaps (see _swap_middle).
+    packed = _swap_middle(latent, (batch * channel * t * pt * h, ph, w, pw))
+    packed = _swap_middle(packed, (batch * channel * t, pt, h * w, ph * pw))
+    packed = _swap_middle(packed, (batch, channel, t * h * w, pt * ph * pw))
+    return packed.reshape(batch * t * h * w, channel * pt * ph * pw)
 
 
 def minimax_h3_unpatchify_video_tokens(
@@ -65,9 +76,12 @@ def minimax_h3_unpatchify_video_tokens(
             f"video rows {int(rows.shape[0])} must be divisible by t*h*w "
             f"{rows_per_sample} for latent_shape={list(latent_shape)}"
         )
-    packed = rows.reshape(-1, t, h, w, channel, pt, ph, pw)
-    latent = torch.einsum("nthwcrpq->nctrhpwq", packed)
-    return latent.reshape(-1, channel, t * pt, h * ph, w * pw).contiguous()
+    batch = int(rows.shape[0]) // rows_per_sample
+    # n t h w c r p q -> n c t r h p w q, the patchify swaps in reverse order.
+    latent = _swap_middle(rows, (batch, t * h * w, channel, pt * ph * pw))
+    latent = _swap_middle(latent, (batch * channel * t, h * w, pt, ph * pw))
+    latent = _swap_middle(latent, (batch * channel * t * pt * h, w, ph, pw))
+    return latent.reshape(batch, channel, t * pt, h * ph, w * pw)
 
 
 def minimax_h3_unpack_audio_tokens(

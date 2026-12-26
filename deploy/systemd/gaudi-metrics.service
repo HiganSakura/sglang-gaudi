@@ -1,0 +1,7 @@
+[Unit]
+Description=Collect Intel Gaudi card metrics into node_exporter textfile
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/bin/gaudi-node-metrics.py

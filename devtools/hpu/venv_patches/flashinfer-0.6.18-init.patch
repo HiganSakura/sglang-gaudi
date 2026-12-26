@@ -1,0 +1,31 @@
+# flashinfer-python 0.6.18 -- fail as ImportError, not AssertionError, when
+# torch has no CUDA.
+#
+# SGLang imports flashinfer behind `try/except ImportError`, which a CUDA-less
+# host passes; the import then died deeper in a device query with
+# `AssertionError: Torch not compiled with CUDA enabled`, which the callers do
+# not catch. Recorded for the record; `apply.py` is the preferred way to
+# reapply it.
+#
+# Applies with: patch -p1 -d <site-packages> < this-file
+#
+--- a/flashinfer/__init__.py
++++ b/flashinfer/__init__.py
+@@ -14,6 +14,17 @@
+ limitations under the License.
+ """
+ 
++import torch as _torch
++
++if not _torch.cuda.is_available():
++    # A CUDA-less torch means every flashinfer symbol is unusable. Signal that
++    # as ImportError, which is what callers guarding this import expect, rather
++    # than letting a later device query raise AssertionError and abort them.
++    raise ImportError(
++        "flashinfer requires CUDA, which this torch build does not have"
++    )
++
++
+ import contextlib
+ import importlib.util
+ 

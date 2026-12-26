@@ -28,6 +28,15 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
     VerificationResult,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.runtime.utils.request_progress import progress_reporting_rank
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.live_preview import (
+    latent_rgb_fit,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.resolved_plan import (
+    minimax_h3_plan_from_batch,
+    minimax_h3_shape_is_still,
+)
 from sglang.multimodal_gen.runtime.utils.precision import (
     autocast_context,
     autocast_enabled_for_device,
@@ -38,6 +47,8 @@ from sglang.multimodal_gen.runtime.utils.torch_compile import (
     ActiveTargetCompiledCallable,
 )
 
+
+logger = init_logger(__name__)
 
 def _required_tensor(value, path: str) -> torch.Tensor:
     if not isinstance(value, torch.Tensor):
@@ -252,6 +263,28 @@ def _minimax_h3_decoder_task(batch: Req) -> str | None:
     return task_value
 
 
+def _is_still(batch: Req) -> bool:
+    plan = minimax_h3_plan_from_batch(batch)
+    return plan is not None and minimax_h3_shape_is_still(plan.shape)
+
+
+def _update_live_preview_fit(
+    batch: Req, *, server_args: ServerArgs, latent: torch.Tensor, frames: torch.Tensor
+) -> None:
+    """Teaches the live-preview colour fit from this render, on the reporting rank."""
+    if batch.is_warmup or not progress_reporting_rank():
+        return
+    fit = latent_rgb_fit(server_args.output_path)
+    if fit is None:
+        return
+    try:
+        fit.accumulate(latent=latent, frames=frames)
+        fit.save()
+    except (ValueError, OSError):
+        # The preview is advisory; the render itself is unaffected.
+        logger.warning("Live preview fit not updated from request %s", batch.request_id, exc_info=True)
+
+
 class MiniMaxH3DecodingStage(DecodingStage):
     def __init__(self, video_vae, audio_vae) -> None:
         super().__init__(vae=video_vae, component_name="video_vae")
@@ -300,6 +333,10 @@ class MiniMaxH3DecodingStage(DecodingStage):
     ) -> VerificationResult:
         result = VerificationResult()
         result.add_check("output", batch.output, [V.is_tensor, V.with_dims(5)])
+        # A still is one frame and no audio; every clip has audio.
+        if batch.audio is None and isinstance(batch.output, torch.Tensor):
+            result.add_check("still frame count", int(batch.output.shape[2]), lambda t: t == 1)
+            return result
         result.add_check("audio", batch.audio, [V.is_tensor, V.with_dims(3)])
         result.add_check("audio_sample_rate", batch.audio_sample_rate, V.positive_int)
         return result
@@ -425,6 +462,13 @@ class MiniMaxH3DecodingStage(DecodingStage):
                     canonical_frames.copy_(visual_frames)
                     visual_frames = canonical_frames
 
+        _update_live_preview_fit(
+            batch, server_args=server_args, latent=visual_latent, frames=visual_frames
+        )
+        if _is_still(batch):
+            # Every rank resolves the same plan, so all skip the replica audio broadcast together.
+            return self._still_output(batch, server_args=server_args, visual_frames=visual_frames)
+
         # Audio VAE weights are replicated. Decode on replica rank 0 and broadcast
         # only within the request's replica, excluding independent DP replicas.
         replica_group = get_replica_group() if model_parallel_is_initialized() else None
@@ -465,6 +509,26 @@ class MiniMaxH3DecodingStage(DecodingStage):
             output=visual_frames,
             audio=output_audio_waveform,
             audio_sample_rate=audio_sample_rate,
+            trajectory_timesteps=batch.trajectory_timesteps,
+            trajectory_latents=batch.trajectory_latents,
+            rollout_trajectory_data=batch.rollout_trajectory_data,
+            trajectory_decoded=None,
+            metrics=batch.metrics,
+            noise_pred=None,
+        )
+
+
+    @staticmethod
+    def _still_output(
+        batch: Req, *, server_args: ServerArgs, visual_frames: torch.Tensor
+    ) -> OutputBatch:
+        """Frame 0 of the decoded clip as [B, C, 1, H, W]; the audio latents are never decoded."""
+        still_frame = visual_frames[:, :, :1].contiguous()
+        still_frame = server_args.pipeline_config.post_decoding(still_frame, server_args)
+        return OutputBatch(
+            output=still_frame,
+            audio=None,
+            audio_sample_rate=None,
             trajectory_timesteps=batch.trajectory_timesteps,
             trajectory_latents=batch.trajectory_latents,
             rollout_trajectory_data=batch.rollout_trajectory_data,

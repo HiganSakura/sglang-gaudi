@@ -163,7 +163,13 @@ def is_cuda_alike():
 
 @lru_cache(maxsize=1)
 def is_hpu() -> bool:
-    return hasattr(torch, "hpu") and torch.hpu.is_available()
+    # Importing the bridge is what makes ``torch.hpu`` exist; with
+    # ``TORCH_DEVICE_BACKEND_AUTOLOAD=0`` (the supported Gaudi contract)
+    # nothing else does it. The predicate owns the import so its answer does
+    # not depend on import order.
+    from sglang.srt.platforms.hpu import hpu_is_available
+
+    return hpu_is_available()
 
 
 @lru_cache(maxsize=1)
@@ -195,20 +201,33 @@ def is_npu() -> bool:
     return True
 
 
+# Resolved once, at import, on purpose.  ``platform.machine()`` reads the
+# process's ``uname`` through a lazily built namedtuple, and that call is
+# untraceable: Dynamo inlines ``platform.uname`` and dies on
+# ``uname_result_base.__new__() takes 6 positional arguments but 7 were
+# given``.  The predicates below sit on the dispatch path of every fused op
+# (``kernels/fused_op.py`` resolves its platform key on the first call), which
+# a decode capture traces, so the probe has to be a value rather than a call.
+_HOST_MACHINE = platform.machine().lower()
+
+
+def host_machine() -> str:
+    """The host CPU architecture, lower-cased, resolved once at import."""
+    return _HOST_MACHINE
+
+
 @lru_cache(maxsize=1)
 def is_host_cpu_x86() -> bool:
-    machine = platform.machine().lower()
     return (
-        machine in ("x86_64", "amd64", "i386", "i686")
+        _HOST_MACHINE in ("x86_64", "amd64", "i386", "i686")
         and hasattr(torch, "cpu")
         and torch.cpu.is_available()
     )
 
 
 def is_host_cpu_arm64() -> bool:
-    machine = platform.machine().lower()
     return (
-        machine in ("aarch64", "arm64")
+        _HOST_MACHINE in ("aarch64", "arm64")
         and hasattr(torch, "cpu")
         and torch.cpu.is_available()
     )
@@ -473,13 +492,22 @@ def get_available_gpu_memory(
         num_gpus = torch.hpu.device_count()
         assert gpu_id < num_gpus
 
+        # `torch.hpu.mem_get_info()` takes no device: it reports the *current* one.  Leaving the
+        # current device wherever the process started means every rank measures device 0, and
+        # `--mem-fraction-static` then sizes the KV cache from a device it does not own - which
+        # over-commits the rank's own device and fails as a bare allocation error rather than as a
+        # sizing error.  The warning below existed but nothing acted on it, so the measurement went
+        # ahead on the wrong device anyway.  Setting it first is what makes the number mean
+        # something; the CUDA and XPU branches can ask for a device directly and do not need this.
         if torch.hpu.current_device() != gpu_id:
             logger.warning(
-                "current device is not %s, but %s, which may cause useless "
-                "memory allocation for torch HPU context.",
+                "current device is not %s, but %s; setting it to %s before measuring HPU "
+                "memory, because mem_get_info() reports the current device only.",
                 gpu_id,
                 torch.hpu.current_device(),
+                gpu_id,
             )
+            torch.hpu.set_device(gpu_id)
 
         free_gpu_memory, total_gpu_memory = torch.hpu.mem_get_info()
 
@@ -560,12 +588,14 @@ def is_pin_memory_available(device=None) -> bool:
 
 
 def async_d2h(tensor: torch.Tensor) -> torch.Tensor:
-    """Enqueue a CUDA-to-pinned-host copy on the current stream."""
-    if not tensor.is_cuda:
+    """Enqueue a device-to-pinned-host copy on the current stream; the reader waits on the result's ``copy_done``."""
+    if not (tensor.is_cuda or tensor.device.type == "hpu"):
         return tensor.to("cpu", non_blocking=True)
     host = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
     host.copy_(tensor, non_blocking=True)
-    tensor.record_stream(torch.cuda.current_stream(tensor.device))
+    if tensor.is_cuda:
+        tensor.record_stream(torch.cuda.current_stream(tensor.device))
+    # On Gaudi the copy is queued on the computing stream, so later work cannot reuse the tensor before it is read.
     return host
 
 
@@ -936,7 +966,7 @@ def get_device_name(device_id: int = 0) -> str:
     if hasattr(torch, "xpu") and torch.xpu.is_available():
         return torch.xpu.get_device_name(device_id)
 
-    if hasattr(torch, "hpu") and torch.hpu.is_available():
+    if is_hpu():
         return torch.hpu.get_device_name(device_id)
 
     if hasattr(torch, "npu") and torch.npu.is_available():
@@ -1075,7 +1105,7 @@ def get_device_capability(device_id: int = 0) -> Tuple[int, int]:
         # Currently XPU version does not contain capability information.
         major, minor = None, None
 
-    if hasattr(torch, "hpu") and torch.hpu.is_available():
+    if is_hpu():
         try:
             # TODO(HandH1998): `get_device_capability` is not supported by `torch.hpu` for now.
             # Update this once the support is available.
@@ -1094,8 +1124,23 @@ def get_compiler_backend(mode=None) -> str:
     if current_platform.is_out_of_tree():
         return current_platform.get_compile_backend(mode)
 
-    if hasattr(torch, "hpu") and torch.hpu.is_available():
-        return "hpu_backend"
+    if is_hpu():
+        # "eager" is the answer, not a choice.  ``hpu_backend`` is the *eager*
+        # Habana Dynamo backend and it cannot run here: its own optimization pass
+        # dereferences ``torch.ops.hpu.weight_permutation``
+        # (``habana_frameworks/torch/dynamo/compile_backend/passes.py:1986``), an
+        # operator only the eager frontend's plugin registers, so the first
+        # compiled call dies with
+        #
+        #   AttributeError: '_OpNamespace' 'hpu' object has no attribute
+        #   'weight_permutation'
+        #
+        # And it was reached: ``vocab_parallel_embedding.py:137`` decorates
+        # ``get_masked_input_and_mask`` with this function's answer.  Under the
+        # lazy frontend - the only frontend this tree runs - the plain body is
+        # what we want anyway, so hand Dynamo "eager" and let it run as written
+        # (``dv4/STEP_LATENCY_NOTES.md`` 6.39).
+        return "eager"
 
     if hasattr(torch, "npu") and torch.npu.is_available():
         try:
@@ -1383,6 +1428,10 @@ def temp_set_env(*, allow_sglang: bool = False, **env_vars: Any):
 
 
 def support_triton(backend: str) -> bool:
+    # Gaudi runs eager torch: there is no Triton backend for the HPU device,
+    # so every ``support_triton`` dispatch below must take its torch path.
+    if is_hpu():
+        return False
     return backend not in ["torch_native", "intel_amx"]
 
 
@@ -2673,12 +2722,34 @@ def set_prometheus_multiproc_dir():
     logger.debug(f"PROMETHEUS_MULTIPROC_DIR: {os.environ['PROMETHEUS_MULTIPROC_DIR']}")
 
 
+def register_dsv41_metrics_collector(registry) -> None:
+    """Put the DP-X caches on the registry ``/metrics`` serves, when a card status directory is configured.
+
+    The collectors live in the frontend but the caches live in the schedulers, so the numbers travel through the
+    directory each card publishes into (``host_tier.write_status``); this registers a collector that reads them at
+    scrape time.  Without the directory nothing is registered - a scrape of a non-DP-X server shows no ``dsv41_*``
+    series rather than a row of zeros.
+    """
+    from sglang.srt.environ import envs
+
+    directory = envs.SGLANG_HPU_DSV41_STATUS_DIR.get()
+    if not directory:
+        return
+    from sglang.srt.hardware_backend.hpu.dsv4.host_tier import (
+        read_status_dir,
+        register_dsv41_metrics,
+    )
+
+    register_dsv41_metrics(registry, lambda: read_status_dir(directory)[0])
+
+
 def add_prometheus_middleware(app):
     # We need to import prometheus_client after setting the env variable `PROMETHEUS_MULTIPROC_DIR`
     from prometheus_client import CollectorRegistry, make_asgi_app, multiprocess
 
     registry = CollectorRegistry()
     multiprocess.MultiProcessCollector(registry)
+    register_dsv41_metrics_collector(registry)
     metrics_route = Mount("/metrics", make_asgi_app(registry=registry))
 
     # Workaround for 307 Redirect for /metrics
@@ -2943,6 +3014,8 @@ def direct_register_custom_op(
             my_lib.impl(op_name, op_func, "XPU")
         elif is_musa():
             my_lib.impl(op_name, op_func, "MUSA")
+        elif is_hpu():
+            my_lib.impl(op_name, op_func, "HPU")
         else:
             my_lib.impl(op_name, op_func, "CUDA")
         if fake_impl is not None:
@@ -4885,14 +4958,43 @@ def reserve_rope_cache_for_long_sequences(model, model_config, logger=None):
     MARGIN = envs.SGLANG_ROPE_CACHE_SAFETY_MARGIN.get()
     ALIGN = envs.SGLANG_ROPE_CACHE_ALIGN.get()
 
-    # 1) Estimate base context upper bound
-    base_ctx = (
-        get_model().context_length
-        or getattr(model_config, "context_len", None)
-        or getattr(model_config, "max_model_len", None)
-        or getattr(model_config.hf_text_config, "max_position_embeddings", None)
-        or 2048
+    # 1) Estimate base context upper bound.  The *resolved* config is the one handed in: reading the global instead made
+    # this reserve the checkpoint's 1,048,576 positions even when the server serves 8,192, which cost the 40 rope caches
+    # about 10 GB of card (SERVING_PERFORMANCE.md 575).
+    base_ctx, source = next(
+        ((value, field) for field in ("context_length", "context_len", "max_model_len")
+         if (value := getattr(model_config, field, None))),
+        (None, None),
     )
+    if not base_ctx:
+        base_ctx, source = getattr(model_config.hf_text_config, "max_position_embeddings", None), "max_position_embeddings"
+    base_ctx = base_ctx or 2048
+    if logger is not None:
+        free_gb = None
+        try:
+            if hasattr(torch, "hpu"):
+                free_bytes, _total = torch.hpu.mem_get_info()
+                free_gb = free_bytes / 2**30
+            elif torch.cuda.is_available():
+                free_bytes, _total = torch.cuda.mem_get_info()
+                free_gb = free_bytes / 2**30
+        except Exception:  # noqa: BLE001 - a diagnostic must never fail the load
+            free_gb = None
+        by_device: dict[str, float] = {}
+        largest: list[tuple[float, str, str]] = []
+        for name, parameter in model.named_parameters():
+            gb = parameter.numel() * parameter.element_size() / 2**30
+            by_device[str(parameter.device)] = by_device.get(str(parameter.device), 0.0) + gb
+            largest.append((gb, name, str(parameter.device)))
+        largest.sort(reverse=True)
+        logger.info(
+            "rope cache: reserving %d positions (from %s); parameters %s, %.1f GB free",
+            base_ctx, source or "the 2048 default",
+            {device: round(gb, 1) for device, gb in by_device.items()},
+            free_gb if free_gb is not None else float("nan"),
+        )
+        for gb, name, device in largest[:3]:
+            logger.info("  largest parameter %.1f GB on %s: %s", gb, device, name)
 
     # 2) Speculative decoding expansion
     steps = int(get_spec().speculative_num_steps or 0)

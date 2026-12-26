@@ -194,6 +194,9 @@ class SchedulerProfilerManager:
                 )
         if hasattr(torch.profiler.ProfilerActivity, "XPU"):
             activity_map["XPU"] = torch.profiler.ProfilerActivity.XPU
+        if hasattr(torch.profiler.ProfilerActivity, "HPU"):
+            # Gaudi's device timeline: without it an "HPU" request recorded host ops only.
+            activity_map["HPU"] = torch.profiler.ProfilerActivity.HPU
         torchprof_activities = [
             activity_map[a] for a in activities if a in activity_map
         ]

@@ -30,6 +30,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot impo
     weight_snapshot,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
@@ -320,7 +321,7 @@ class LoRAPipeline(ComposedPipelineBase):
         # clear device cache to free up unused memory
         if torch.get_device_module().is_available():
             torch.get_device_module().synchronize()
-            torch.get_device_module().empty_cache()
+            current_platform.empty_cache()
 
         offload_disabled_modules = []
         for module_name in module_names:

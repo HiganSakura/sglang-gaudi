@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import logging
+import os
 import time
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Union
@@ -66,6 +67,8 @@ from sglang.srt.eplb.expert_location import (
     set_global_expert_location_metadata,
 )
 from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
+from sglang.srt.hardware_backend.hpu.lazy import flush_lazy_graph
+from sglang.srt.hardware_backend.hpu.dsv4 import capture as hpu_dsv4_capture
 from sglang.srt.kv_canary.api import install_canary
 from sglang.srt.kv_canary.runner.canary_manager import context_tuple
 from sglang.srt.kv_canary.token_oracle.install import install_token_oracle_from_env
@@ -222,6 +225,7 @@ from sglang.srt.utils import (
     enable_show_time_cost,
     get_available_gpu_memory,
     is_host_cpu_arm64,
+    is_hpu,
     is_npu,
     require_gathered_buffer,
     reserve_rope_cache_for_long_sequences,
@@ -652,6 +656,9 @@ class ModelRunner:
         self.init_token_oracle()
         self.sampler = create_sampler()
         self.load_model()
+        # Lazy mode only: launch the load-time graph before the first forward
+        # accumulates on top of it (see hardware_backend/hpu/lazy.py).
+        flush_lazy_graph()
         prepare_moe_topk(model=self.model, model_config=self.model_config)
 
         self.maybe_init_dwdp()
@@ -899,6 +906,10 @@ class ModelRunner:
         self._unified_memory_pool = result.unified_memory_pool
 
         self._init_post_memory_pool_components()
+        # Lazy mode only: the pool and the post-pool capturers allocate a large
+        # number of device tensors, which must not share a launch with the
+        # first forward (see hardware_backend/hpu/lazy.py).
+        flush_lazy_graph()
 
     def _init_post_memory_pool_components(self):
         """Post-pool component wiring, split out of alloc_memory_pool so forks
@@ -1110,6 +1121,10 @@ class ModelRunner:
         self.decode_cuda_graph_runner = capture.decode.runner
         self.graph_memory_usage = capture.memory_usage
         self.graph_time_usage = capture.time_usage
+        # Gaudi models whose prefill runs compiled graphs from a fixed set compile them all here, before serving.
+        warm_prefill = getattr(self.model, "hpu_warm_prefill", None)
+        if is_hpu() and warm_prefill is not None and not self.is_draft_worker and envs.SGLANG_HPU_PREFILL_WARM.get():
+            warm_prefill(self)
 
         if is_scale_joiner:
             if self._elastic_cuda_graph_enabled():
@@ -1240,6 +1255,40 @@ class ModelRunner:
 
         if not self.is_draft_worker:
             get_offloader().post_init()
+
+        # Boundary instrument (SERVING_PERFORMANCE.md 235): the failing 2160 MB request is sized like w13 and the MoE repack
+        # never runs, so it is either in the preload below or in the KV pool sizing after it.  These two prints separate them.
+        _pp_free = None
+        try:
+            import torch as _tp
+
+            _tp.hpu.synchronize()
+            _pp_free, _pp_total = _tp.hpu.mem_get_info()
+            print(
+                "[boundary] before preload_dsv41_weights: free %.1f GiB of %.1f GiB"
+                % (_pp_free / 2**30, _pp_total / 2**30),
+                flush=True,
+            )
+        except Exception as _exc:
+            print("[boundary] before preload: mem_get_info failed %r" % (_exc,), flush=True)
+
+        # Gaudi DeepSeek-V4.1 derives device state from its loaded weights: the
+        # attention orchestrators' dequantized projections and the routed
+        # experts' operator ABI.  Bind it here.  The loader has just run
+        # ``process_weights_after_loading``, and ``init_memory_pools`` sizes the
+        # KV pool against what is resident only after this method returns, so a
+        # bind left to the first forward would be allocated out of the pool's
+        # budget instead of charged against it.  The helper self-gates (HPU and
+        # the V4.1 checkpoint), so this is a no-op on every other route; an
+        # overlapped startup load has no final weights yet and keeps the lazy
+        # path.
+        if self.startup_weight_load is None and is_hpu():
+            from sglang.srt.hardware_backend.hpu.attention.dsv4_backend import (
+                preload_dsv41_weights,
+            )
+
+            preload_dsv41_weights(self)
+            print('[boundary] after preload_dsv41_weights', flush=True)
 
         self.maybe_precompile_model_kernels_after_loading()
 
@@ -2014,6 +2063,28 @@ class ModelRunner:
             )
 
         # Sample the next tokens
+        #
+        # Timed under the existing step report's gate, not a new one
+        # (``hpu_dsv4_capture.report_enabled()``).  ``report_step`` fires at the end
+        # of the model's forward, so these are logged here rather than marked -
+        # marks accumulate for the next step's line, which would misattribute them
+        # (``dsv4/STEP_LATENCY_NOTES.md`` 6.92-6.94).
+        _prof_report = hpu_dsv4_capture.report_enabled()
+        _prof_t = time.perf_counter() if _prof_report else 0.0
+        if _prof_report:
+            # How much device work is still outstanding when the model forward
+            # returns.  Semantically neutral - a synchronize changes no result -
+            # and it decides whether the replay's ~32 ms wait (6.85) and the
+            # transfer's ~22 ms wait (6.96) are the same device work seen twice or
+            # two separate costs.  If this is ~0 the replay already waited; if it
+            # is ~20 ms it did not, and ~54 ms of the step is device occupancy
+            # (``dsv4/STEP_LATENCY_NOTES.md`` 6.97).
+            _prof_sync_start = time.perf_counter()
+            torch.hpu.synchronize()
+            logger.info(
+                "STEP_TAIL sync_after_model=%.2f ms",
+                (time.perf_counter() - _prof_sync_start) * 1e3,
+            )
         next_token_ids = self.sampler(
             logits_output,
             forward_batch.sampling_info,
@@ -2036,7 +2107,38 @@ class ModelRunner:
             next_token_ids=next_token_ids,
             forward_batch=forward_batch,
         )
-        return next_token_ids
+        if _prof_report:
+            _prof_after_sampler = time.perf_counter()
+            logger.info(
+                "STEP_TAIL sampler=%.2f ms (sampler + penalizer + ngram)",
+                (_prof_after_sampler - _prof_t) * 1e3,
+            )
+        # The sampled ids go back on the host here, inside the forward, rather
+        # than at the scheduler's first read of them.
+        #
+        # Every consumer wants host ids: the prefill path converts with
+        # ``next_token_ids.tolist()`` (``batch_result_processor.py:301``) and the
+        # spec-v2 path *asserts* they are already there
+        # (``assert result.next_token_ids.is_cpu``).  Doing the conversion once,
+        # at the one place the ids are produced, is what makes those two readers
+        # agree.
+        if (
+            is_hpu()
+            and forward_batch.forward_mode.is_decode()
+            and not forward_batch.return_logprob
+        ):
+            # A decode result is read one round later: the overlap scheduler copies it with ``copy_to_cpu`` after
+            # launching the next step, and the PP loop after its ring brings it back.  Copying here blocks the host
+            # until this step is done, so the next step's preparation ran while the card sat idle (~29 ms of an
+            # 88 ms single-card token), and it serialised a PP stage's two microbatches (SERVING_PERFORMANCE.md 471).
+            return next_token_ids
+        _ids = next_token_ids.cpu()
+        if _prof_report:
+            logger.info(
+                "STEP_TAIL ids_cpu=%.2f ms (transfer)",
+                (time.perf_counter() - _prof_after_sampler) * 1e3,
+            )
+        return _ids
 
     def compute_logprobs_only(
         self,

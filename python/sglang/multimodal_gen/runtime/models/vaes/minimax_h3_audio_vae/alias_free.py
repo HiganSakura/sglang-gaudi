@@ -127,7 +127,8 @@ class UpSample1d(nn.Module):
         x = F.conv_transpose1d(
             x, self.filter.expand(C, -1, -1), stride=self.stride, groups=C
         )
-        x.mul_(self.ratio)
+        # Out of place: Gaudi eager computes in-place updates of conv outputs wrongly (minimax_h3_audio_vae_check.py).
+        x = x * self.ratio
         x = x[..., self.pad_left : -self.pad_right]
 
         return x

@@ -297,6 +297,15 @@ async def lifespan(fast_api_app: FastAPI):
         add_prometheus_middleware(app)
         enable_func_timer()
 
+    # The DSV4.1 status page.  Mounted only when the runner has somewhere to publish its card numbers, so a serve without a
+    # cache never shows an empty page that looks like a cache with nothing in it (status_server.py).
+    try:
+        from sglang.srt.hardware_backend.hpu.dsv4 import status_server
+
+        status_server.register_status_routes(fast_api_app)
+    except ImportError:  # a build without the HPU backend
+        pass
+
     # Init tracing
     if get_observability().enable_trace:
         process_tracing_init(

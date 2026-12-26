@@ -27,12 +27,14 @@ from sglang.srt.utils import (
     cpu_has_amx_support,
     device_context,
     is_cpu,
+    is_hpu,
     is_npu,
     next_power_of_2,
 )
 
 _is_npu = is_npu()
 _use_cpu = is_cpu() and cpu_has_amx_support()
+_is_hpu = is_hpu()
 
 # Maximum rows per Triton block for layernorm gated kernel
 MAX_ROWS_PER_BLOCK = 4
@@ -47,6 +49,7 @@ def rms_norm_ref(
     group_size=None,
     norm_before_gate=True,
     upcast=True,
+    activation: str = "swish",
 ):
     dtype = x.dtype
     N = x.shape[-1]
@@ -56,7 +59,7 @@ def rms_norm_ref(
         x = x.float()
         z = z.float() if z is not None else z
     if z is not None and not norm_before_gate:
-        x = x * F.silu(z)
+        x = x * _gate(z, activation)
     if group_size is None:
         rstd = 1 / torch.sqrt((x.square()).mean(dim=-1, keepdim=True) + eps)
         out = (x * rstd * weight) + bias if bias is not None else (x * rstd * weight)
@@ -67,8 +70,17 @@ def rms_norm_ref(
         if bias is not None:
             out = out + bias
     if z is not None and norm_before_gate:
-        out *= F.silu(z)
+        out *= _gate(z, activation)
     return out.to(dtype)
+
+
+def _gate(z, activation: str):
+    """The gate of ``_layer_norm_fwd_1pass_kernel``'s ACTIVATION."""
+    if activation in ("swish", "silu"):
+        return F.silu(z)
+    if activation == "sigmoid":
+        return torch.sigmoid(z)
+    raise NotImplementedError(f"rmsnorm_gated gate {activation!r}")
 
 
 @triton.jit
@@ -498,6 +510,17 @@ class RMSNorm(torch.nn.Module):
             )
             return torch.ops.sgl_kernel.fused_rmsnorm_gated_cpu(
                 x, self.weight, z, self.eps
+            )
+        elif _is_hpu:
+            return rms_norm_ref(
+                x,
+                self.weight,
+                self.bias,
+                z=z,
+                eps=self.eps,
+                group_size=self.group_size,
+                norm_before_gate=self.norm_before_gate,
+                activation=self.activation,
             )
         else:
             return layernorm_fn(

@@ -120,3 +120,48 @@ def test_saved_video_decodes_to_every_frame(tmp_path):
     codec, count = probe.split(",")
     assert codec == "h264"
     assert int(count) == FRAMES
+
+
+def _top_level_atoms(path) -> list[str]:
+    """The MP4's top-level box types in file order."""
+    blob = path.read_bytes()
+    atoms, offset = [], 0
+    while offset + 8 <= len(blob):
+        size = int.from_bytes(blob[offset : offset + 4], "big")
+        kind = blob[offset + 4 : offset + 8].decode("latin-1")
+        if size == 1:
+            size = int.from_bytes(blob[offset + 8 : offset + 16], "big")
+        elif size == 0:
+            size = len(blob) - offset
+        atoms.append(kind)
+        offset += size
+    return atoms
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+@pytest.mark.parametrize("with_audio", [False, True])
+def test_saved_video_is_faststart(tmp_path, with_audio):
+    """`-movflags +faststart`: the index (moov) precedes the media (mdat), so playback starts mid-download."""
+    rng = np.random.default_rng(2)
+    frames = rng.integers(0, 256, (FRAMES, SIZE, SIZE, 3), dtype=np.uint8)
+    sample = torch.from_numpy(frames).permute(3, 0, 1, 2).float() / 255.0
+    audio = (
+        torch.from_numpy(rng.standard_normal(16000).astype(np.float32) * 0.1)
+        if with_audio
+        else None
+    )
+
+    saved = tmp_path / "clip.mp4"
+    save_outputs(
+        [sample],
+        DataType.VIDEO,
+        FPS,
+        True,
+        lambda _idx: str(saved),
+        audio=audio,
+        audio_sample_rate=16000 if with_audio else None,
+    )
+
+    atoms = _top_level_atoms(saved)
+    assert "moov" in atoms and "mdat" in atoms, atoms
+    assert atoms.index("moov") < atoms.index("mdat"), atoms

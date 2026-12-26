@@ -127,6 +127,70 @@ async def voice_chat(disaggregation_mode: str, tokenizer_manager: TokenizerManag
         await tokenizer_manager.generate_request(generate_req_input, None).__anext__()
 
 
+@warmup("decode_rows")
+async def decode_rows(disaggregation_mode: str, tokenizer_manager: TokenizerManager):
+    """Decode one request, then two, then as many as the scheduler admits (``max_running_requests``, at most 8),
+    so the decode plans - and the multi-row ones the microbatches can take - are captured at boot, one shape at
+    a time, rather than on a user's request.  Custom warmups run before the server's own warmup request."""
+    import asyncio
+
+    from sglang.srt.runtime_context import get_schedule
+
+    from sglang.srt.environ import envs
+
+    count = min(int(get_schedule().max_running_requests or 1), 8)
+    wanted = sorted({1, 2, count})
+    if envs.SGLANG_HPU_PP_SINGLE_BATCH.get():
+        # One batch of all running requests reaches every row count up to the limit; a shape first met while serving
+        # prepares and captures for over a minute on both stages (493).
+        wanted = list(range(1, count + 1))
+    limit = envs.SGLANG_HPU_DSV41_WARMUP_ROWS.get()
+    if limit:
+        # A development boot: only the plans up to this many rows; the rest prepare on first use (~1 min each).
+        wanted = [rows for rows in wanted if rows <= int(limit)] or [1]
+
+    async def one(seed: int) -> None:
+        rng = np.random.default_rng(seed)
+        generate_req_input = GenerateReqInput(
+            input_ids=rng.integers(2**16, size=[128]).tolist(),
+            sampling_params={"max_new_tokens": 24, "temperature": 0.0, "ignore_eos": True},
+        )
+        if disaggregation_mode != "null":
+            generate_req_input.bootstrap_room = 0
+            generate_req_input.bootstrap_host = FAKE_BOOTSTRAP_HOST
+        async for _ in tokenizer_manager.generate_request(generate_req_input, None):
+            pass
+
+    for rows in wanted:
+        logger.info("Warmup decode_rows: %d requests decoding together", rows)
+        await asyncio.gather(*(one(seed) for seed in range(rows)))
+
+
+@warmup("prefill_lengths")
+async def prefill_lengths(disaggregation_mode: str, tokenizer_manager: TokenizerManager):
+    """One fresh random prompt per length in ``SGLANG_HPU_DSV41_WARMUP_PREFILL_LENGTHS``, in order: the padded prefill
+    program of each (row bucket, search bucket) a length ends in compiles now instead of on a user's prompt
+    (``hardware_backend/hpu/dsv4/warm_prefill.py`` against a serving instance does the same through the API)."""
+    from sglang.srt.environ import envs
+
+    value = envs.SGLANG_HPU_DSV41_WARMUP_PREFILL_LENGTHS.get()
+    if not value:
+        raise ValueError("the prefill_lengths warmup needs SGLANG_HPU_DSV41_WARMUP_PREFILL_LENGTHS")
+    lengths = [int(part) for part in value.split(",") if part.strip()]
+    rng = np.random.default_rng(0)
+    for length in lengths:
+        logger.info("Warmup prefill_lengths: %d tokens", length)
+        generate_req_input = GenerateReqInput(
+            input_ids=rng.integers(1000, 60000, size=[length]).tolist(),
+            sampling_params={"max_new_tokens": 1, "temperature": 0.0, "ignore_eos": True},
+        )
+        if disaggregation_mode != "null":
+            generate_req_input.bootstrap_room = 0
+            generate_req_input.bootstrap_host = FAKE_BOOTSTRAP_HOST
+        async for _ in tokenizer_manager.generate_request(generate_req_input, None):
+            pass
+
+
 @warmup("prefill_shapes")
 async def prefill_shapes(disaggregation_mode: str, tokenizer_manager: TokenizerManager):
     """Warmup Triton kernels across a wide range of prefill seq_lens (up to 32K).

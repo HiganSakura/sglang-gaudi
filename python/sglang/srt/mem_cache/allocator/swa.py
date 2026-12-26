@@ -7,19 +7,25 @@ from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_hpu, is_npu
 from sglang.srt.utils.common import get_num_new_pages
 from sglang.srt.utils.invariants import Bucket, Invariant, IsTrue, expect
 
 logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
+_is_hpu = is_hpu()
 
 if _is_npu:
     import torch_npu
 
     from sglang.srt.hardware_backend.npu.allocator_npu import (
         NPUPagedTokenToKVPoolAllocator,
+    )
+
+if _is_hpu:
+    from sglang.srt.hardware_backend.hpu.allocator_hpu import (
+        HPUPagedTokenToKVPoolAllocator,
     )
 
 
@@ -76,6 +82,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         else:
             if _is_npu:
                 PagedTokenToKVPoolAllocatorClass = NPUPagedTokenToKVPoolAllocator
+            elif _is_hpu:
+                PagedTokenToKVPoolAllocatorClass = HPUPagedTokenToKVPoolAllocator
             else:
                 PagedTokenToKVPoolAllocatorClass = PagedTokenToKVPoolAllocator
             self.full_attn_allocator = PagedTokenToKVPoolAllocatorClass(
@@ -294,7 +302,14 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         seq_lens_cpu: torch.Tensor,
         last_loc: torch.Tensor,  # last_loc for full layers
         extend_num_tokens: int,
+        last_loc_cpu: torch.Tensor | None = None,
     ):
+        # ``last_loc_cpu`` is the host copy of ``last_loc``, materialised where it was produced.  The
+        # full-layer allocator needs it as a Python list, and reading a device tensor there fails
+        # under the lazy frontend (SERVING_PERFORMANCE.md 273-275).
+        from sglang.srt.hardware_backend.hpu.lazy import flush_lazy_graph as _fs3
+
+        _fs3("Q4-swa-entry")
         assert self.page_size > 1
 
         num_new_pages = get_num_new_pages(
@@ -313,9 +328,13 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 last_loc,
                 extend_num_tokens,
                 num_new_pages=num_new_pages,
+                last_loc_cpu=last_loc_cpu,
             )
 
         swa_last_loc = self.translate_loc_from_full_to_swa(last_loc)
+        from sglang.srt.hardware_backend.hpu.lazy import flush_lazy_graph as _fs3b
+
+        _fs3b("Q4b-post-translate")
 
         alloc_full_indices = self.full_attn_allocator.alloc_extend(
             prefix_lens,
@@ -324,6 +343,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             seq_lens_cpu,
             last_loc,
             extend_num_tokens,
+            last_loc_cpu=last_loc_cpu,
             num_new_pages=num_new_pages,
         )
         alloc_swa_indices = self.swa_attn_allocator.alloc_extend(
@@ -447,6 +467,13 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 self.full_to_swa_index_mapping,
                 indices_2d,
                 alloc_swa_indices.to(torch.int64),
+            )
+        elif _is_hpu:
+            # index_copy_ instead of an eager index_put_, ~4x cheaper on Gaudi (SERVING_PERFORMANCE.md 404).
+            self.full_to_swa_index_mapping.index_copy_(
+                0,
+                alloc_full_indices.to(torch.int64),
+                alloc_swa_indices.to(self.full_to_swa_index_mapping.dtype),
             )
         else:
             self.full_to_swa_index_mapping[alloc_full_indices] = alloc_swa_indices

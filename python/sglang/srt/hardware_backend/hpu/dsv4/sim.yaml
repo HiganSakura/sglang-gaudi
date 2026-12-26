@@ -1,0 +1,80 @@
+# The served DeepSeek-V4.1-Flash deployment, as data.
+#
+# Architecture facts are deliberately NOT repeated here. The emitter reads
+# ``geometry.py`` and the checkpoint's ``config.json`` exactly as the runtime
+# does, so a checkpoint that changes shape changes the simulated graph too.
+# What lives here is only what silicon measured and what the deployment chose.
+#
+# Consumed by :mod:`sglang.srt.hardware_backend.hpu.dsv4.simulate`.
+
+model:
+  id: deepseek-v4.1-flash
+  activation_dtype: bf16
+  weight_dtype: mxfp4
+
+# Fallback architecture, used only when no checkpoint `config.json` is passed on
+# the command line. The serving process always has a real one; these are the
+# checkpoint-derived numbers from EP_LAYOUT_PLAN.md so the emitter is runnable
+# on a laptop. `geometry.py` still owns the shape-specialized literals.
+geometry:
+  hidden_size: 5120
+  num_hidden_layers: 43
+  num_attention_heads: 64
+  q_lora_rank: 1024
+  kv_lora_rank: 512
+  qk_rope_head_dim: 64
+  n_routed_experts: 256
+  num_experts_per_tok: 6
+  n_shared_experts: 1
+  moe_intermediate_size: 2048
+
+deployment:
+  # A TensorSim catalog setup: which card, which server, which fabric. The
+  # catalog ids are TensorSim's; see `tensorsim hardware show dsv41-8x-gaudi2`.
+  setup: dsv41-8x-gaudi2
+  # How sglang-gaudi lays the job out. `tp` also decides how the simulated
+  # FLOPs and bytes are sharded across ranks.
+  parallel:
+    tp: 8
+    ep: 8
+    pp: 1
+    dp: 1
+    cp: 1
+
+run:
+  batch: 1
+  context_len: 8192
+  prefill_tokens: 0
+  decode_tokens: 1
+
+# Host time, measured on silicon. STEP_LATENCY_NOTES.md bills an eager decode
+# step as ~980 ms of MoE, ~190 ms of native attention, ~680 ms for the rest of
+# the layer loop, and ~0.9 s of scheduler / detokenizer / D2H glue outside
+# ``model_runner.forward``.
+#
+# These are the *check* on the card's per-operator model, not the source of it:
+# the time each operator takes lives on the TensorSim card
+# (`intel_gaudi2_dsv41.launch.op_time_ns`), and the emitter prints the card's
+# implied section totals next to these. A divergence means the card or this
+# schedule has gone stale.
+launch:
+  measured_section_ms:
+    rest: 680.0
+    attention: 190.0
+    moe: 980.0
+  # State a per-op cost instead of a section total to let the total fall out of
+  # the schedule, for example:
+  #   rest_ns: 273000
+  #   attention_ns: 552000
+  #   moe_ns: 877000
+  per_step_ns: 900000000
+  # The eager extend re-launches the loop once per prompt row; ~8 ms/row gross,
+  # ~6.4 ms/row once the fixed pass is subtracted.
+  prefill_dispatch_ns_per_row: 6400000
+
+# A captured step is one guarded region entry per Dynamo graph break per layer.
+# 6.34 counts 998 `TorchDynamo Cache Lookup` calls in one captured decode step
+# on this tree, and 6.10 explains the structure (34 graph breaks x 43 layers).
+# The emitter marks regions at this density so the graph carries the count the
+# card's per-region cost was derived from, and so it scales with the layer count.
+regions_per_layer: 23.2093   # 998 / 43

@@ -4,6 +4,8 @@
 
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+import os
+
 import torch
 import torch.distributed
 
@@ -137,3 +139,25 @@ def moe_tensor_model_parallel_all_reduce(input_: torch.Tensor) -> torch.Tensor:
 def moe_expert_parallel_all_reduce(input_: torch.Tensor) -> torch.Tensor:
     """All-reduce the input tensor across moe expert parallel group."""
     return get_moe_ep_group().all_reduce(input_)
+
+
+_MOE_EP_GROUP_NAME: Optional[str] = None
+def _moe_ep_group_name() -> str:
+    """The moe-EP group's name, resolved once per process."""
+    global _MOE_EP_GROUP_NAME
+    if _MOE_EP_GROUP_NAME is None:
+        _MOE_EP_GROUP_NAME = get_moe_ep_group().unique_name
+    return _MOE_EP_GROUP_NAME
+
+
+def warm_moe_ep_group_name() -> None:
+    """Resolve the moe-EP group name before a capture traces.
+
+    Best-effort like ``warm_tp_group_name``: a process without a parallel
+    context keeps the lazy read, which fails closed with the same error when the
+    collective is actually needed.
+    """
+    try:
+        _moe_ep_group_name()
+    except RuntimeError:
+        pass

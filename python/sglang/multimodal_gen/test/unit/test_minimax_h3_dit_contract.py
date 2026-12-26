@@ -374,8 +374,10 @@ def test_tp_and_ulysses_admission_uses_tp_local_shapes():
         ring_size=1,
     )
 
+    # 56 heads, the 14336 MLP and 32 audio channels do not split 6 ways: heads and MLP are padded, audio replicated.
+    model._validate_tp_config(arch=arch, tp_size=6)
     with pytest.raises(ValueError):
-        model._validate_tp_config(arch=arch, tp_size=3)
+        model._validate_tp_config(arch=arch, tp_size=5)
     with pytest.raises(ValueError):
         MiniMaxH3DiTModel._validate_sequence_parallel_config(
             arch=arch,
@@ -850,3 +852,16 @@ def test_cuda_ulysses_qkv_pack_is_bit_exact():
 
     actual = pack_qkv_destination_major(q.contiguous(), k.contiguous(), v, world_size)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_tp_padding_rounds_up_and_pads_with_zeros():
+    from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import _pad_rows, _tp_padded
+
+    assert _tp_padded(56, 6) == 60 and _tp_padded(14336, 6) == 14340
+    assert _tp_padded(56, 2) == 56
+    weight = torch.ones(3, 4)
+    padded = _pad_rows(weight, 5)
+    assert padded.shape == (5, 4) and padded[:3].eq(1).all() and padded[3:].eq(0).all()
+    assert _pad_rows(weight, 3) is weight
+    with pytest.raises(ValueError):
+        _pad_rows(weight, 2)

@@ -107,8 +107,9 @@ class EagleDraftWorkerBase(ABC):
         self.draft_worker.init_attention_backends()
         self.init_attention_backend()
 
-    def init_cuda_graphs(self):
-        """Capture draft graphs (decode disabled on the draft TpModelWorker)."""
+    def init_cuda_graphs(self, capture_decode_cuda_graph: bool = True):
+        """Capture draft graphs (decode disabled on the draft TpModelWorker). ``_capture_cuda_graphs`` sets the
+        runners and checks the graph configuration itself; the flag is accepted for ``Scheduler.init_all_cuda_graphs``."""
         self.draft_worker.init_cuda_graphs(capture_decode_cuda_graph=False)
         self._capture_cuda_graphs()
 
@@ -314,9 +315,9 @@ class BaseSpecWorker(ABC):
         if self.draft_worker is not None:
             self.draft_worker.init_attention_backends()
 
-    def init_cuda_graphs(self):
+    def init_cuda_graphs(self, capture_decode_cuda_graph: bool = True):
         if self.draft_worker is not None:
-            self.draft_worker.init_cuda_graphs()
+            self.draft_worker.init_cuda_graphs(capture_decode_cuda_graph=capture_decode_cuda_graph)
 
     def on_verify_complete_cpu(
         self, num_correct_drafts_per_req: list[int], batch_size: int = 0

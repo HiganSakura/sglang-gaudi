@@ -445,9 +445,15 @@ def prepare_mlp_sync_batch_raw(
         world = parallel.world_group
         group = torch.distributed.group.WORLD
         device = world.device
-    elif len(offload_tags) == 0 and (
-        disable_overlap_schedule
-        or envs.SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH.get()
+    elif (
+        len(offload_tags) == 0
+        # A group without an accelerator device (HPU's coordinator reports cpu) cannot take its tensors on the
+        # device group's backend; the cpu group serves it.
+        and tp_group.device.type != "cpu"
+        and (
+            disable_overlap_schedule
+            or envs.SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH.get()
+        )
     ):
         group = tp_group.device_group
         device = tp_group.device

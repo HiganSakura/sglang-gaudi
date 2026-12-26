@@ -23,13 +23,18 @@ def triton_autotune_configs():
     # Maximum threads per block is architecture-dependent in theory, but in reality all are 1024
     max_threads_per_block = 1024
     # Default to warp size 32 if not defined by device
-    warp_size = getattr(
-        torch.get_device_module().get_device_properties(
-            torch.get_device_module().current_device()
-        ),
-        "warp_size",
-        32,
-    )
+    warp_size = 32
+    accelerator = torch.accelerator.current_accelerator()
+    # Gaudi has no warps, and its property query acquires the card, which belongs to one process: this runs at
+    # import, also in the HTTP server process.
+    if accelerator is None or accelerator.type != "hpu":
+        warp_size = getattr(
+            torch.get_device_module().get_device_properties(
+                torch.get_device_module().current_device()
+            ),
+            "warp_size",
+            32,
+        )
     if warp_size is None:
         warp_size = 32
     # Autotune for warp counts which are powers of 2 and do not exceed thread per block limit

@@ -180,6 +180,7 @@ def init_parallel_group_coordinator(
         "vae_decode",
         "replica",
         "encoder_data",
+        "encoder_fold",
     ], f"parallel_mode {parallel_mode} is not supported"
     if parallel_mode == "sequence":
         return SequenceParallelGroupCoordinator(
@@ -196,6 +197,7 @@ def init_parallel_group_coordinator(
             "vae_decode": "vae_decode_group",
             "replica": "replica_group",
             "encoder_data": "encoder_dp_group",
+            "encoder_fold": "encoder_fold_group",
         }.get(parallel_mode, "cfg_group")
         return GroupCoordinator(
             group_ranks=group_ranks,
@@ -320,6 +322,39 @@ def get_replica_group() -> GroupCoordinator:
     if _REPLICA is not None:
         return _REPLICA
     return get_world_group()
+
+
+_REPLICA_SLICES: dict[int, GroupCoordinator] = {}
+
+
+def get_replica_slice_group(size: int) -> GroupCoordinator:
+    """This rank's slice of its replica: the replica's ranks in consecutive groups of ``size``. Created on first use,
+    which every rank of the world must reach together (encoder loading does)."""
+    if size in _REPLICA_SLICES:
+        return _REPLICA_SLICES[size]
+    replica = get_replica_group()
+    if size <= 0 or replica.world_size % size:
+        raise ValueError(f"a replica of {replica.world_size} ranks does not split into slices of {size}")
+    world = get_world_group()
+    # Every replica's slices, in one order on every rank: torch.distributed creates groups collectively.
+    replica_ranks = [list(ranks) for ranks in _replica_rank_lists()]
+    slices = [ranks[start : start + size] for ranks in replica_ranks for start in range(0, len(ranks), size)]
+    _REPLICA_SLICES[size] = init_parallel_group_coordinator(
+        group_ranks=slices,
+        local_rank=world.local_rank,
+        backend=torch.distributed.get_backend(world.device_group),
+        parallel_mode="encoder_fold",
+    )
+    return _REPLICA_SLICES[size]
+
+
+def _replica_rank_lists() -> list[list[int]]:
+    """Every pipeline replica's global ranks (one list per replica, rank-ordered)."""
+    replica = get_replica_group()
+    world_size = get_world_group().world_size
+    gathered = [None] * world_size
+    torch.distributed.all_gather_object(gathered, tuple(replica.ranks), group=get_world_group().cpu_group)
+    return sorted({tuple(ranks) for ranks in gathered})
 
 
 def get_encoder_data_parallel_group() -> GroupCoordinator | None:

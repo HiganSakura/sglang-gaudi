@@ -241,7 +241,14 @@ def allocate_ple_host_table(
             f"unknown PLE offload backend {backend!r}; choose from {PLE_OFFLOAD_BACKENDS}"
         )
     if backend == "pinned":
-        return torch.empty(tuple(shape), dtype=dtype, device="cpu", pin_memory=True)
+        # Pinned for the CUDA kernel, which reads the rows through the pointer; elsewhere
+        # (Gaudi) the host gathers the rows itself, so the table is ordinary host memory.
+        return torch.empty(
+            tuple(shape),
+            dtype=dtype,
+            device="cpu",
+            pin_memory=torch.cuda.is_available(),
+        )
 
     numel = 1
     for d in shape:
@@ -262,6 +269,25 @@ def allocate_ple_host_table(
     table = storage.view(dtype).view(*[int(d) for d in shape])
     table._sglang_ple_file_path = path  # consumed by PleFilePrefetcher
     return table
+
+
+def gather_ple_rows_on_host(
+    table: torch.Tensor,
+    ids: torch.Tensor,
+    *,
+    vocab_start: int,
+    vocab_end: int,
+) -> torch.Tensor:
+    """bf16 rows of a host table for global row ids, on the host: [*ids.shape, dim].
+
+    Same contract as the CUDA gather kernel: an id outside [vocab_start, vocab_end)
+    belongs to another tensor-parallel rank's shard and yields a zero row.
+    """
+    ids = ids.to(device="cpu", dtype=torch.long)
+    in_shard = (ids >= vocab_start) & (ids < vocab_end)
+    local_ids = torch.where(in_shard, ids - vocab_start, torch.zeros_like(ids))
+    rows = torch.nn.functional.embedding(local_ids, table).to(torch.bfloat16)
+    return torch.where(in_shard.unsqueeze(-1), rows, torch.zeros_like(rows))
 
 
 def make_ple_file_prefetcher(table: torch.Tensor) -> Optional[PleFilePrefetcher]:
@@ -481,3 +507,45 @@ def _mapping_rss_bytes(
     except OSError:
         return None
     return total
+
+
+_MASK64 = (1 << 64) - 1
+_SPLITMIX_GAMMA = 0x9E3779B97F4A7C15
+_SPLITMIX_M1 = 0xBF58476D1CE4E5B9
+_SPLITMIX_M2 = 0x94D049BB133111EB
+_LAYER_SEED_STRIDE = 10007
+
+
+def _splitmix64(x: int) -> int:
+    x = (x + _SPLITMIX_GAMMA) & _MASK64
+    x = ((x ^ (x >> 30)) * _SPLITMIX_M1) & _MASK64
+    x = ((x ^ (x >> 27)) * _SPLITMIX_M2) & _MASK64
+    return (x ^ (x >> 31)) & _MASK64
+
+
+def ple_layer_multipliers(
+    *, seed: int, unigram_vocab_size: int, ple_layer_index: int, size: int
+) -> list[int]:
+    """The odd hash multipliers of one PLE layer's n-gram positions (the checkpoint's ``layer_multipliers``)."""
+    max_long = (1 << 63) - 1
+    half_bound = max(1, max_long // max(unigram_vocab_size, 1) // 2)
+    base_seed = seed + _LAYER_SEED_STRIDE * ple_layer_index
+    return [
+        2 * (_splitmix64((base_seed + _SPLITMIX_GAMMA * (idx + 1)) & _MASK64) % half_bound) + 1
+        for idx in range(size)
+    ]
+
+
+def ple_head_vocab_sizes(
+    *, ngram_vocab_size_base: int, first_head: int, num_heads: int
+) -> list[int]:
+    """Hash-table sizes of heads ``first_head``.. : consecutive primes from ``ngram_vocab_size_base`` on."""
+    import sympy
+
+    prime = ngram_vocab_size_base - 1
+    sizes = []
+    for head in range(first_head + num_heads):
+        prime = int(sympy.nextprime(prime))
+        if head >= first_head:
+            sizes.append(prime)
+    return sizes

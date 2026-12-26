@@ -34,6 +34,10 @@ from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs, get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.perf_logger import StageProfiler
+from sglang.multimodal_gen.runtime.utils.request_progress import (
+    ReportingTqdm,
+    report_progress,
+)
 
 logger = init_logger(__name__)
 
@@ -132,10 +136,18 @@ class PipelineStage(StageDedupMixin, ABC):
     ) -> tqdm:
         is_main_rank = not world_group_is_initialized() or get_world_rank() == 0
         disable = disable or (batch is not None and batch.is_warmup)
-        return tqdm(
+        on_step = None
+        if batch is not None and not batch.is_warmup:
+            request_id, stage = batch.request_id, self._active_profile_stage_name()
+
+            def on_step(done: int, steps: int) -> None:
+                report_progress(request_id, stage, done, steps)
+
+        return ReportingTqdm(
             iterable=iterable,
             total=total,
             disable=disable or not is_main_rank,
+            on_step=on_step,
             **kwargs,
         )
 
@@ -426,6 +438,8 @@ class PipelineStage(StageDedupMixin, ABC):
         self._current_batch_is_warmup = batch.is_warmup
         if warmup_metrics is not None:
             warmup_metrics.active_stage_name = self._component_stage_name()
+        if not batch.is_warmup:
+            report_progress(batch.request_id, stage_name, 0, 0)
         try:
             with StageProfiler(
                 stage_name,

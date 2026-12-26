@@ -50,6 +50,7 @@ from sglang.srt.layers.dp_attention import (
     set_is_extend_in_batch,
     world_dp_gather_enabled,
 )
+from sglang.srt.layers.rotary_embedding.dual_range import offset_mrope_positions
 from sglang.srt.model_executor.forward_batch_deepseek_mha_mixin import (
     ForwardBatchDeepSeekMHAMixin,
 )
@@ -64,6 +65,7 @@ from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.utils import (
     is_cpu,
     is_hip,
+    is_hpu,
     is_npu,
     support_triton,
 )
@@ -85,6 +87,71 @@ _skip_attn_backend_init_warned = False
 
 _is_npu = is_npu()
 _is_cpu = is_cpu()
+_is_hpu_device = is_hpu()
+
+
+def _offset_rope_ranges(forward_batch, batch) -> torch.Tensor:
+    """The batch's M-RoPE positions moved into each request's rope range (Req.rope_position_offset)."""
+    if not batch.reqs:
+        return forward_batch.mrope_positions
+    offsets = [req.rope_position_offset for req in batch.reqs]
+    if forward_batch.forward_mode.is_decode():
+        tokens = [1] * len(offsets)
+    elif forward_batch.forward_mode.is_extend() and forward_batch.spec_info is None:
+        tokens = list(batch.extend_lens)
+    else:
+        # Speculative verify and draft batches: the same number of tokens a request.
+        tokens = [forward_batch.mrope_positions.shape[-1] // len(offsets)] * len(offsets)
+    return offset_mrope_positions(forward_batch.mrope_positions, offsets, tokens)
+
+
+def _engram_decode_host(batch, seq_lens_cpu):
+    """Host tokens, positions and request slots of a decode batch, or None when they are not all on the host.
+
+    A decode step feeds each request's last sampled token at position ``seq_len - 1``; the scheduler holds both on the
+    host already.
+    """
+    reqs = batch.reqs
+    if seq_lens_cpu is None or len(reqs) != int(seq_lens_cpu.shape[0]):
+        return None
+    positions = seq_lens_cpu.to(torch.int64) - 1
+    current, previous = [], []
+    for req, position in zip(reqs, positions.tolist()):
+        # By position, not by the end of what the host holds: under the overlap scheduler a decode batch is built
+        # before its input token (the previous step's output) reaches the host, so the host's last token is the one
+        # before it.  -1 marks a token the host does not hold yet.
+        known = list(req.origin_input_ids) + list(req.output_ids)
+        current.append(known[position] if position < len(known) else -1)
+        history = known[max(0, position - 3) : position]
+        previous.append([-1] * (3 - len(history)) + history)
+    return (
+        torch.tensor(current, dtype=torch.int64),
+        positions,
+        torch.tensor([req.kv.req_pool_idx for req in reqs], dtype=torch.int64),
+        # The three tokens before each one, oldest first (-1 before the sequence start): the engram history the
+        # device producer and the host hasher are seeded from (hardware_backend/hpu/dsv4/device_engram.py).
+        torch.tensor(previous, dtype=torch.int64),
+    )
+
+
+def _engram_extend_history(batch) -> Optional[torch.Tensor]:
+    """The three prompt tokens before each request's extend start, oldest first, zero-padded at the front: the
+    engram history the hasher reads for the chunk's first tokens (``EngramHasher.seed_history``'s layout).
+
+    A request starting on a cached prefix has no committed history on its pool row - nothing ran the prefix there -
+    so the chunk's first tokens hashed against whatever the row's last request left (SERVING_PERFORMANCE.md 469);
+    a chunk continuation's three tokens are the ones its commit holds, so the row is right for both.
+    """
+    rows = []
+    for req in batch.reqs:
+        prefix = len(req.prefix_indices)
+        tail = [int(token) for token in req.origin_input_ids[max(0, prefix - 3) : prefix]]
+        rows.append([0] * (3 - len(tail)) + tail)
+    if not rows:
+        return None
+    return torch.tensor(rows, dtype=torch.int32)
+
+
 _is_hip = is_hip()
 
 
@@ -484,6 +551,19 @@ class NgramEmbeddingInfo:
         )
 
 
+def _mrope_delta(mm_input) -> int:
+    """A multimodal request's M-RoPE position delta as an int, read from its tensor once per request."""
+    cached = getattr(mm_input, "_mrope_delta_int", None)
+    if cached is None:
+        delta = mm_input.mrope_position_delta
+        cached = int(delta.item()) if isinstance(delta, torch.Tensor) else int(delta)
+        try:
+            mm_input._mrope_delta_int = cached
+        except AttributeError:
+            pass
+    return cached
+
+
 @dataclass
 class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     """Store all inputs of a forward pass."""
@@ -525,6 +605,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     mamba_track_seqlens: Optional[torch.Tensor] = None  # shape: [b], int64
     mamba_prefill_track_mask_cpu: Optional[List[bool]] = None
     mamba_track_seqlens_cpu: Optional[List[int]] = None
+    # mamba_track_mask of a decode batch on the host (rows whose state lands on the track grid this step).
+    mamba_track_mask_cpu: Optional[List[bool]] = None
     # Deferred mamba init ops: COW pairs and clear indices (performed on forward stream)
     mamba_cow_src_indices: Optional[torch.Tensor] = None
     mamba_cow_dst_indices: Optional[torch.Tensor] = None
@@ -570,6 +652,24 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     seq_lens_cpu: Optional[torch.Tensor] = None
     # Fresh only for non-speculative extend; speculative modes use device slots.
     req_pool_indices_cpu: Optional[torch.Tensor] = None
+    # Gaudi decode: host (tokens, positions, request slots) for the engram hash,
+    # so the step need not read them back off the device.
+    engram_decode_host: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
+    # Each request's pool-row generation (``req_generation``), for the device engram's per-request history.
+    engram_decode_generations: Optional[list] = None
+    # Gaudi DSV4.1 slotted state: one tuple per step row of the request's own state tensors, in
+    # ``Dsv41SharedState.row_names`` order.  Set by the attention backend before the forward and read inside the
+    # compiled step, so the tensors are the step's *arguments* - rebound on every call and every replay - rather
+    # than module attributes a trace would bind once (``dsv4_backend._publish_slots``).
+    hpu_slot_state: Optional[Tuple[Tuple[torch.Tensor, ...], ...]] = None
+    # Gaudi DSV4.1 expert parallelism: which rows of the gathered MoE tile are a DP rank's real decode rows (bool,
+    # device), so its padding rows take no route; a step argument for the same reason as ``hpu_slot_state``
+    # (``moe.set_step_rows``).
+    hpu_route_counts: Optional[torch.Tensor] = None
+    # Gaudi DSV4.1: the decode step's SWA slots buffer (``Dsv41SharedState.step_swa_slots``), one of two the host
+    # alternates every step; a step argument so a replayed step reads the buffer written for it, not the one that was
+    # current when the program was recorded (``dsv4_backend._publish_slots``).
+    hpu_step_swa_slots: Optional[torch.Tensor] = None
 
     # For logprob
     top_logprobs_nums: Optional[List[int]] = None
@@ -864,7 +964,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
         self.original_global_num_tokens_cpu = batch.global_num_tokens
         self.global_num_tokens_cpu = global_num_tokens
-        pin_memory = is_pin_memory_available(device)
+        # Pageable on HPU: see ``prepare_mlp_sync_batch``'s copy below.
+        pin_memory = is_pin_memory_available(device) and not _is_hpu_device
         self.global_num_tokens_gpu = torch.tensor(
             global_num_tokens, dtype=torch.int64, pin_memory=pin_memory
         ).to(device, non_blocking=True)
@@ -943,9 +1044,13 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             seq_lens_sum=batch.seq_lens_sum,
             # Inputs aliased by reference from ScheduleBatch
             seq_lens_cpu=seq_lens_cpu,
+            # Decode too: the Gaudi DSV4.1 backend keeps per-request host bookkeeping by pool row and must not read
+            # the device rows back each step (dsv4_backend._sticky_decode_bucket).
             req_pool_indices_cpu=(
                 getattr(batch, "req_pool_indices_cpu", None)
                 if batch.forward_mode.is_extend_without_speculative()
+                or batch.forward_mode.is_decode()
+                or batch.forward_mode.is_target_verify()
                 else None
             ),
             orig_seq_lens=batch.orig_seq_lens,
@@ -962,6 +1067,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             mamba_track_seqlens_cpu=(
                 list(batch.mamba_track_seqlens_cpu)
                 if batch.mamba_track_seqlens_cpu is not None
+                else None
+            ),
+            mamba_track_mask_cpu=(
+                list(batch.mamba_track_mask_cpu)
+                if getattr(batch, "mamba_track_mask_cpu", None) is not None
                 else None
             ),
             mamba_cow_src_indices=batch.mamba_cow_src_indices,
@@ -998,6 +1108,21 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         )
 
         ret._maybe_init_non_generation_fields(batch)
+        if _is_hpu_device:
+            # model_config imports the quantization registry, which imports this module.
+            from sglang.srt.configs.model_config import is_deepseek_v4
+
+            engram = is_deepseek_v4(model_runner.model_config.hf_config)
+        else:
+            engram = False
+        if engram and batch.forward_mode.is_decode():
+            ret.engram_decode_host = _engram_decode_host(batch, seq_lens_cpu)
+            pool = getattr(batch, "req_to_token_pool", None)
+            generation = getattr(pool, "req_generation", None)
+            if generation is not None:
+                ret.engram_decode_generations = [int(generation[req.kv.req_pool_idx]) for req in batch.reqs]
+        elif engram and batch.forward_mode.is_extend() and ret.engram_history is None:
+            ret.engram_history = _engram_extend_history(batch)
 
         device = model_runner.device
 
@@ -1100,6 +1225,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 ret.extend_prefix_lens,
                 ret.extend_seq_lens,
                 ret.extend_num_tokens,
+                ret.extend_prefix_lens_cpu,
+                ret.extend_seq_lens_cpu,
             )
             if ret.positions is None:
                 ret.positions = positions
@@ -1123,6 +1250,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 )
             else:
                 ret._compute_mrope_positions(model_runner, batch)
+            ret.mrope_positions = _offset_rope_ranges(ret, batch)
 
         # Init lora information
         if (
@@ -1444,11 +1572,16 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             # Compute all requests together to avoid per-request Python loops.
             deltas_list = [0] * batch_size
             for i, mm in enumerate(mm_inputs):
-                deltas_list[i] = mm.mrope_position_delta.item() if mm is not None else 0
-            deltas = torch.tensor(
-                deltas_list, dtype=torch.int64, device=model_runner.device
-            )
-            positions_1d = (deltas - 1) + seq_lens_int64
+                deltas_list[i] = _mrope_delta(mm) if mm is not None else 0
+            if all(delta == deltas_list[0] for delta in deltas_list):
+                # One delta (a single request, or all equal): a constant, no host-to-device copy. A tensor built
+                # from a Python list on the device every step is a blocking copy that drains the queue on Gaudi:
+                # a 379K-token Qwen4 conversation with one image decoded 65 tok/s instead of 81.
+                positions_1d = seq_lens_int64 + (deltas_list[0] - 1)
+            else:
+                deltas = torch.tensor(deltas_list, dtype=torch.int64).pin_memory()
+                deltas = deltas.to(model_runner.device, non_blocking=True)
+                positions_1d = (deltas - 1) + seq_lens_int64
             self.mrope_positions = positions_1d.unsqueeze(0).repeat(3, 1)
             return
 
@@ -1618,6 +1751,12 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             # tokens should be padded to the same length. We will also use
             # reduce-scatter instead of all-reduce after MLP.
             max_num_tokens = max(global_num_tokens)
+            if _is_hpu_device and get_flags().dp.idle_as_decode and not self.is_extend_in_batch:
+                # A decode step's rows a rank, rounded up to a few sizes: every size is a step program to compile and
+                # record, and requests arriving and finishing visit every count between 1 and the cap.
+                from sglang.srt.hardware_backend.hpu.dsv4.geometry import decode_rows_bucket
+
+                max_num_tokens = decode_rows_bucket(max_num_tokens)
             global_num_tokens = [max_num_tokens] * sync_group_size
             buffer_len = max_num_tokens * sync_group_size
         else:
@@ -1731,18 +1870,29 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     )
                 else:
                     bs = self.batch_size = num_tokens
+                    # Rows exist only under MAX_LEN, i.e. beside a decode; beside a prefill the rank stays idle.
+                    if self.forward_mode.is_idle() and bs > 0 and get_flags().dp.idle_as_decode:
+                        # The padding rows read and write the pools' reserved padding slots (request row 0, KV slot 0).
+                        self._original_forward_mode = self.forward_mode
+                        self.forward_mode = ForwardMode.DECODE
+                        # Empty host mirrors, so the padding below fills them as it does the device tensors.
+                        self.seq_lens_cpu = torch.empty(0, dtype=self.seq_lens.dtype)
+                        self.req_pool_indices_cpu = torch.empty(0, dtype=self.req_pool_indices.dtype)
         elif self.forward_mode.is_extend():
             self.extend_num_tokens = num_tokens
 
         # padding
         self._pad_inputs_to_size(model_runner, num_tokens, bs)
         self.global_num_tokens_cpu = global_num_tokens
-        self.use_pin_memory = not _is_cpu
+        # On HPU a copy from pinned memory is blocking under the eager pipeline and waits out the step in flight,
+        # which overlap scheduling is meant to hide; from pageable memory the bridge snapshots the bytes and queues it.
+        self.use_pin_memory = not _is_cpu and not _is_hpu_device
         global_num_tokens_pinned = torch.tensor(
             global_num_tokens, pin_memory=self.use_pin_memory
         )
         self.global_num_tokens_gpu.copy_(
-            global_num_tokens_pinned, non_blocking=self.use_pin_memory
+            global_num_tokens_pinned,
+            non_blocking=self.use_pin_memory or _is_hpu_device,
         )
 
         TboForwardBatchPreparer.prepare(
@@ -2100,6 +2250,8 @@ def compute_position(
     extend_prefix_lens: torch.Tensor,
     extend_seq_lens: torch.Tensor,
     extend_seq_lens_sum: int,
+    extend_prefix_lens_cpu: Optional[List[int]] = None,
+    extend_seq_lens_cpu: Optional[List[int]] = None,
 ):
     if support_triton(attn_backend):
         positions, extend_start_loc = compute_position_triton(
@@ -2107,16 +2259,86 @@ def compute_position(
             extend_seq_lens,
             extend_seq_lens_sum,
         )
+    elif is_hpu() and extend_prefix_lens_cpu is None and extend_seq_lens_cpu is None:
+        positions, extend_start_loc = _compute_uniform_position_on_device(
+            extend_prefix_lens, extend_seq_lens, extend_seq_lens_sum
+        )
     else:
         positions, extend_start_loc = compute_position_torch(
-            extend_prefix_lens, extend_seq_lens
+            extend_prefix_lens,
+            extend_seq_lens,
+            extend_prefix_lens_cpu,
+            extend_seq_lens_cpu,
         )
     return positions, extend_start_loc
 
 
-def compute_position_torch(
-    extend_prefix_lens: torch.Tensor, extend_seq_lens: torch.Tensor
+def _compute_uniform_position_on_device(
+    extend_prefix_lens: torch.Tensor,
+    extend_seq_lens: torch.Tensor,
+    extend_seq_lens_sum: int,
 ):
+    """Positions of an extend whose lengths exist only on the card (spec v2 draft extend after a verify): every
+    request extends by the same count (the draft window), so they are built on the card with no host read."""
+    from sglang.srt.utils.async_probe import assert_on_device
+
+    requests = extend_seq_lens.numel()
+    if requests == 0 or extend_seq_lens_sum % requests:
+        raise RuntimeError(
+            "an extend without CPU length mirrors on HPU must extend every request by the same count"
+        )
+    width = extend_seq_lens_sum // requests
+    assert_on_device((extend_seq_lens == width).all())
+    steps = torch.arange(width, device=extend_seq_lens.device)
+    positions = (extend_prefix_lens.long()[:, None] + steps).flatten()
+    extend_start_loc = torch.arange(requests, device=extend_seq_lens.device, dtype=extend_seq_lens.dtype) * width
+    return positions, extend_start_loc
+
+
+def compute_position_torch(
+    extend_prefix_lens: torch.Tensor,
+    extend_seq_lens: torch.Tensor,
+    extend_prefix_lens_cpu: Optional[List[int]] = None,
+    extend_seq_lens_cpu: Optional[List[int]] = None,
+):
+    if is_hpu():
+        if extend_prefix_lens_cpu is None or extend_seq_lens_cpu is None:
+            raise RuntimeError(
+                "HPU position construction requires the scheduler's CPU length "
+                "mirrors; copying extend lengths from HPU to CPU synchronizes "
+                "the device and is unsupported."
+            )
+        if (
+            len(extend_prefix_lens_cpu) != len(extend_seq_lens_cpu)
+            or len(extend_prefix_lens_cpu) != extend_prefix_lens.numel()
+            or len(extend_seq_lens_cpu) != extend_seq_lens.numel()
+        ):
+            raise ValueError(
+                "HPU position CPU mirrors must match the device extend-length "
+                "tensor sizes."
+            )
+        # The scheduler already has these exact values and stores CPU mirrors
+        # alongside the HPU tensors. Reuse those lists: an HPU -> CPU -> HPU
+        # round-trip here synchronizes the device before prefill and stalls the
+        # Habana pipeline. Iterating HPU 0-dim tensors is also unsupported by
+        # the bridge's CompleteArgumentSpec packing.
+        prefix_lens = extend_prefix_lens_cpu
+        extend_lens = extend_seq_lens_cpu
+        positions = torch.cat(
+            [
+                torch.arange(
+                    int(prefix_len),
+                    int(prefix_len) + int(extend_len),
+                    device=extend_prefix_lens.device,
+                )
+                for prefix_len, extend_len in zip(prefix_lens, extend_lens)
+            ],
+            axis=0,
+        )
+        # Exclusive prefix sums without a slice: an eager write into a slice (empty for one request) cost the host
+        # ~3 ms of a ~26 ms Qwen4 MTP cycle on Gaudi (greedy 78.5 -> 88.8 tok/s, one stream).
+        extend_start_loc = torch.cumsum(extend_seq_lens, dim=0, dtype=extend_seq_lens.dtype) - extend_seq_lens
+        return positions.to(torch.int64), extend_start_loc
     positions = torch.cat(
         [
             torch.arange(

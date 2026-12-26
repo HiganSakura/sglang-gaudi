@@ -200,7 +200,6 @@ class HybridCacheController(BaseHiCacheController):
         write_policy: str = "write_through_selective",
         io_backend: str = "",
         storage_backend: Optional[str] = None,
-        prefetch_threshold: int = 256,
         model_name: Optional[str] = None,
         storage_backend_extra_config: Optional[dict] = None,
         transfer_layer_id_max: Optional[int] = None,
@@ -227,7 +226,6 @@ class HybridCacheController(BaseHiCacheController):
             write_policy=write_policy,
             io_backend=io_backend,
             storage_backend=None,
-            prefetch_threshold=prefetch_threshold,
             model_name=model_name,
             storage_backend_extra_config=storage_backend_extra_config,
             enable_storage_metrics=enable_storage_metrics,
@@ -246,7 +244,6 @@ class HybridCacheController(BaseHiCacheController):
         if startup_storage_backend is not None:
             self.attach_storage_backend(
                 storage_backend=startup_storage_backend,
-                prefetch_threshold=prefetch_threshold,
                 model_name=model_name,
                 storage_backend_extra_config=storage_backend_extra_config,
                 host_pools=getattr(mem_pool_host, "entries", None),
@@ -280,7 +277,6 @@ class HybridCacheController(BaseHiCacheController):
     def attach_storage_backend(
         self,
         storage_backend: str,
-        prefetch_threshold: int = 256,
         model_name: Optional[str] = None,
         storage_backend_extra_config: Optional[dict] = None,
         host_pools: Optional[list[PoolEntry]] = None,
@@ -304,7 +300,6 @@ class HybridCacheController(BaseHiCacheController):
         try:
             super().attach_storage_backend(
                 storage_backend=storage_backend,
-                prefetch_threshold=prefetch_threshold,
                 model_name=model_name,
                 storage_backend_extra_config=storage_backend_extra_config,
             )
@@ -338,7 +333,7 @@ class HybridCacheController(BaseHiCacheController):
     @staticmethod
     def parse_storage_backend_extra_config(
         storage_backend_extra_config: Optional[str],
-    ) -> tuple[dict, int, float, float, bool]:
+    ) -> tuple[dict, float, float, bool]:
         extra_config = {}
         if storage_backend_extra_config:
             if storage_backend_extra_config.startswith("@"):
@@ -362,7 +357,7 @@ class HybridCacheController(BaseHiCacheController):
             else:
                 extra_config = json.loads(storage_backend_extra_config)
 
-        prefetch_threshold = extra_config.pop("prefetch_threshold", 256)
+
         prefetch_timeout_base = extra_config.pop("prefetch_timeout_base", 1)
         prefetch_timeout_per_ki_token = extra_config.pop(
             "prefetch_timeout_per_ki_token", 0.25
@@ -370,11 +365,6 @@ class HybridCacheController(BaseHiCacheController):
         hicache_storage_pass_prefix_keys = extra_config.pop(
             "hicache_storage_pass_prefix_keys", False
         )
-
-        if not isinstance(prefetch_threshold, int):
-            raise ValueError(
-                f"prefetch_threshold must be int, got {type(prefetch_threshold).__name__}"
-            )
         if not isinstance(prefetch_timeout_base, (int, float)):
             raise ValueError(
                 f"prefetch_timeout_base must be number, got {type(prefetch_timeout_base).__name__}"
@@ -389,12 +379,14 @@ class HybridCacheController(BaseHiCacheController):
                 "hicache_storage_pass_prefix_keys must be bool, got "
                 f"{type(hicache_storage_pass_prefix_keys).__name__}"
             )
-
+        if not isinstance(extra_config, dict):
+            raise ValueError(
+                f"storage backend extra config must be a dict, got {type(extra_config).__name__}"
+            )
         return (
             extra_config,
-            prefetch_threshold,
-            float(prefetch_timeout_base),
-            float(prefetch_timeout_per_ki_token),
+            prefetch_timeout_base,
+            prefetch_timeout_per_ki_token,
             hicache_storage_pass_prefix_keys,
         )
 
@@ -945,11 +937,6 @@ class HybridCacheController(BaseHiCacheController):
         self._all_reduce(hit_tensor, torch.distributed.ReduceOp.MIN, local_groups)
         storage_hit_count = int(hit_tensor.item())
         storage_hit_count -= storage_hit_count % self.page_size
-        if storage_hit_count < self.prefetch_threshold:
-            with self.pp_prefetch_state_lock:
-                self.pp_prefetch_decisions[rid] = PPPrefetchDecision.SKIPPED
-            return PrefetchSubmission(decision=False)
-
         ticket.storage_hit_count = storage_hit_count
         operation.is_pp_broadcast = True
         state = PPPrefetchState(ticket=ticket, operation=operation)
@@ -1220,6 +1207,27 @@ class HybridCacheController(BaseHiCacheController):
 
         kv_hit_pages = hit_result.kv_hit_pages
         operation.pool_storage_result.update_kv_hit_pages(kv_hit_pages)
+        if not kv_hit_pages and hash_value:
+            # Diagnostic, temporary: a query went out and the store answered "nothing", which is the one outcome the page
+            # cannot show.  Report the keys asked for, the pools the query named, and whether a file exists for the first key.
+            directory = getattr(self.storage_backend, "file_path", None)
+            suffix = getattr(self.storage_backend, "_StorageBackend__suffix", None) or getattr(
+                self.storage_backend, "config_suffix", ""
+            )
+            pools = [str(transfer.name) for transfer in (operation.pool_transfers or [])]
+            existing = []
+            if directory:
+                import os as _os
+
+                stem = f"{hash_value[0]}{suffix}"
+                existing = [
+                    name for name in _os.listdir(directory) if name.startswith(hash_value[0]) and ".bin" in name
+                ][:8]
+            logger.warning(
+                "HICACHE-QUERY asked %d page(s), first key %s; pools %s; files on disk for that key: %s; answer kv=%d pools=%s",
+                len(hash_value), hash_value[0][:16], pools, existing, kv_hit_pages,
+                hit_result.extra_pool_hit_pages,
+            )
 
         return (
             hash_value[:kv_hit_pages],

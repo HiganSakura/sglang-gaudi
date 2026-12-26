@@ -12,6 +12,7 @@ from typing import Any
 
 import torch
 
+from sglang.multimodal_gen.runtime.cache.spectrum import SpectrumMixin
 from sglang.multimodal_gen.runtime.cache.cache_dit_integration import (
     CacheDitConfig,
     disable_cache_on_transformer,
@@ -44,6 +45,12 @@ from sglang.multimodal_gen.runtime.platforms import (
     current_platform,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.runtime.utils.request_cancel import cancel_requested
+from sglang.multimodal_gen.runtime.utils.request_progress import progress_reporting_rank
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.live_preview import (
+    LivePreview,
+    latent_rgb_fit,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.nvtx_pytorch_hooks import maybe_nvtx_range
 from sglang.multimodal_gen.runtime.utils.perf_logger import StageProfiler
@@ -683,9 +690,10 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             or current_platform.is_mps()
             or current_platform.is_npu()
             or current_platform.is_xpu()
+            or current_platform.is_hpu()
         ):
             raise RuntimeError(
-                "MiniMax H3 full-loop denoise requires CPU, CUDA, MPS, XPU, or Ascend NPU"
+                "MiniMax H3 full-loop denoise requires CPU, CUDA, MPS, XPU, Ascend NPU, or Intel Gaudi"
             )
 
         device = current_platform.get_local_torch_device()
@@ -739,6 +747,7 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
         placement_managed = self._component_residency_manager is not None
         if placement_managed:
             self._manage_dit_use_site(self.transformer, "transformer", batch)
+        model = None
         try:
             model = _resolve_denoise_model(
                 self.transformer,
@@ -797,6 +806,9 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                     if not batch.is_warmup:
                         self.step_profile()
 
+                live_preview = _maybe_live_preview(
+                    ctx, batch=batch, server_args=server_args, num_steps=len(sigmas_video) - 1
+                )
                 video_rows, audio_rows = minimax_h3_denoise_loop(
                     model=model,
                     model_forward=partial(
@@ -817,13 +829,36 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                     audio_cond_noise_aug_for_inference=float(audio_noise_aug),
                     attn_metadata=attn_metadata,
                     on_step=on_step,
+                    on_video_estimate=(
+                        live_preview.on_video_estimate if live_preview is not None else None
+                    ),
+                    stop_requested=(
+                        None
+                        if batch.is_warmup
+                        else partial(
+                            _stop_requested,
+                            output_path=server_args.output_path,
+                            request_id=batch.request_id,
+                        )
+                    ),
                     step_profiler=partial(
                         self._profile_denoising_step,
                         batch=batch,
                     ),
                 )
         finally:
+            # The Spectrum history (on the device for a resident DiT) is dead weight through the VAE decode; on two
+            # cards the decode of the next request did not fit beside it.
+            if isinstance(model, SpectrumMixin):
+                model.release_spectrum_history()
             self._finish_active_component_use()
+            if device.type == "hpu":
+                logger.info(
+                    "MiniMax-H3 device memory after the denoise loop (rank %d): %.2f GB allocated, %.2f GB peak",
+                    torch.distributed.get_rank() if torch.distributed.is_initialized() else 0,
+                    torch.hpu.memory_allocated() / 2**30,
+                    torch.hpu.max_memory_allocated() / 2**30,
+                )
         _publish_full_loop_outputs(
             ctx,
             batch=batch,
@@ -1223,6 +1258,30 @@ def _expand_initial_rows(
         full_audio[positive.audio_update_mask] = initial_audio
         initial_audio = full_audio
     return initial_video, initial_audio
+
+
+def _stop_requested(_step: int, *, output_path: str | None, request_id: str | None) -> bool:
+    return cancel_requested(output_path=output_path, request_id=request_id)
+
+
+def _maybe_live_preview(
+    ctx: _FullLoopContext, *, batch: Req, server_args: ServerArgs, num_steps: int
+) -> LivePreview | None:
+    """A live preview on the reporting rank once a finished render has calibrated the colour fit."""
+    if batch.is_warmup or not batch.request_id or not progress_reporting_rank():
+        return None
+    fit = latent_rgb_fit(server_args.output_path)
+    matrix = fit.matrix() if fit is not None else None
+    if matrix is None:
+        return None
+    return LivePreview(
+        request_id=batch.request_id,
+        matrix=matrix,
+        latent_t=ctx.latent_t,
+        latent_h=ctx.latent_h,
+        latent_w=ctx.latent_w,
+        num_steps=num_steps,
+    )
 
 
 def _publish_full_loop_outputs(

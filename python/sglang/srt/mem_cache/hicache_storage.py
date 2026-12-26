@@ -173,6 +173,10 @@ class HiCacheStorage(ABC):
     It abstracts the underlying storage mechanism, allowing different implementations to be used.
     """
 
+    # Pages the controller moves in one batched call (prefetch, backup, hit query); a backend whose calls carry a
+    # fixed cost raises it.
+    batch_pages: int = STORAGE_BATCH_SIZE
+
     # todo, the page size of storage backend does not have to be the same as the same as host memory pool
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
         self.mem_pool_host = mem_pool_host
@@ -484,8 +488,17 @@ class HiCacheFile(HiCacheStorage):
             expected = target_location.numel() * target_location.element_size()
             with open(tensor_path, "rb", buffering=0) as f:
                 buf = memoryview(target_location.view(torch.uint8).contiguous().numpy())
+                # A page whose file does not match the expected size is a miss, not an error: the tier has to survive a layout
+                # or geometry change (the SWA rows moved from elements to bytes, SERVING_PERFORMANCE.md 620), and a reader that
+                # raised took the whole prefetch thread down with it.
+                size = os.path.getsize(tensor_path)
+                if size != expected:
+                    logger.warning(
+                        "HiCacheFile page %s is %d bytes, expected %d; treating it as a miss", suffixed, size, expected
+                    )
+                    return None
                 if f.readinto(buf) != expected:
-                    raise IOError(f"Short read for {suffixed}")
+                    return None
             self._evictor.touch(suffixed, tensor_path)
             if self.metadata_cache is not None:
                 self.metadata_cache.add(suffixed)
@@ -529,6 +542,9 @@ class HiCacheFile(HiCacheStorage):
         reserved = False
         try:
             value_bytes = value.numel() * value.element_size()
+            if value_bytes == 0:
+                # A virtual pool has nothing to store; see the zero-length rule in _collect_existing_component_keys.
+                return True
             # Ask the evictor to admit + reserve disk space (evicting if needed).
             if not self._evictor.reserve(suffixed, value_bytes, key=key):
                 return False
@@ -592,7 +608,10 @@ class HiCacheFile(HiCacheStorage):
             existing_files = set()
             with os.scandir(self.file_path) as entries:
                 for entry in entries:
-                    if entry.is_file() and entry.name in target_files:
+                    # A zero-length file is not a page: DeepSeek-V4.1's anchor pool is virtual - its page is the union of the
+                    # component pools - so its "page" is written empty.  Counting it as present made the store promise a page
+                    # it could not hand back, and the transfer then aborted silently (SERVING_PERFORMANCE.md 630).
+                    if entry.is_file() and entry.name in target_files and entry.stat().st_size > 0:
                         existing_files.add(entry.name)
             return existing_files
 
@@ -621,15 +640,19 @@ class HiCacheFile(HiCacheStorage):
                 f"{self._get_component_key(keys[page_idx], name)}.bin" in existing_files
             )
 
-        # Longest contiguous KV prefix present in storage.
-        kv_pages = next(
-            (
-                i
-                for i in range(len(keys))
-                if f"{self._get_component_key(keys[i])}.bin" not in existing_files
-            ),
-            len(keys),
-        )
+        # Longest contiguous KV prefix present in storage.  The anchor gate applies only when this store has anchor pages at
+        # all: DeepSeek-V4.1's anchor pool is virtual (a page is the union of its component pools), so it writes no anchor file
+        # and the component list below is what decides the prefix (SERVING_PERFORMANCE.md 630).
+        def _anchor_present(index: int) -> bool:
+            return f"{self._get_component_key(keys[index])}.bin" in existing_files
+
+        if any(_anchor_present(index) for index in range(len(keys))):
+            kv_pages = next(
+                (index for index in range(len(keys)) if not _anchor_present(index)),
+                len(keys),
+            )
+        else:
+            kv_pages = len(keys)
 
         hit_count: dict[str, int] = {PoolName.KV: kv_pages} if kv_pages else {}
         final_pages = kv_pages
@@ -638,6 +661,10 @@ class HiCacheFile(HiCacheStorage):
             if final_pages == 0:
                 break
             name = transfer.name
+            if name in (PoolName.KV, "__default__"):
+                # The anchor is accounted for above.  Treating it as a component asks for a "<key>.kv" file that no stack
+                # writes, which clamped every page to zero and made a fully stored prefix unusable (SERVING_PERFORMANCE.md 630).
+                continue
             if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
                 boundary = next(
                     (i for i in range(kv_pages) if not has_component(i, name)), kv_pages

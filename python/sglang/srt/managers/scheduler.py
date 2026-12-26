@@ -20,6 +20,7 @@ import math
 import os
 import signal
 import sys
+import threading
 import time
 from array import array
 from collections import deque
@@ -109,6 +110,8 @@ from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
 from sglang.srt.environ import envs, exportable_env_vars
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
+from sglang.srt.hardware_backend.hpu import keep_warm as hpu_keep_warm
+from sglang.srt.hardware_backend.hpu.dsv4 import cpu_affinity as hpu_cpu_affinity
 from sglang.srt.layers.moe import initialize_moe_config
 from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
 from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
@@ -208,6 +211,7 @@ from sglang.srt.managers.prefill_delayer import (
     PrefillDelayerSinglePassExecutor,
     RecentPrefillBatchSizeTracker,
 )
+from sglang.srt.managers.rope_window import RopeWindow
 from sglang.srt.managers.schedule_batch import (
     FINISH_ABORT,
     MultimodalInputs,
@@ -279,7 +283,6 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
     SchedulerWeightUpdaterManager,
 )
 from sglang.srt.managers.scheduler_input_blocker import SchedulerInputBlocker
-from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.managers.utils import (
     EmbeddingBatchResult,
     GenerationBatchResult,
@@ -342,6 +345,7 @@ from sglang.srt.utils import (
     get_int_env_var,
     is_cuda,
     is_hip,
+    is_hpu,
     is_mps,
     kill_itself_when_parent_died,
     rank_consensus_checker,
@@ -392,7 +396,19 @@ TEST_RETRACT_INTERVAL = envs.SGLANG_TEST_RETRACT_INTERVAL.get()
 TEST_RETRACT_NO_PREFILL_BS = envs.SGLANG_TEST_RETRACT_NO_PREFILL_BS.get()
 
 
-STEP_MAX_US = 2_000_000
+# Phase timers for the decode step, off unless asked for.  The step is
+# host-bound, so the split that decides where the next day of work goes is
+# enqueue against drain: ``dispatch`` stops when ``forward_batch_generation``
+# returns, which is when the host has handed the work over, and a synchronize
+# right after it separates device backlog from host time that the result path
+# would otherwise be charged with.  See
+# ``hardware_backend/hpu/dsv4/STEP_LATENCY_NOTES.md`` section 4.
+_STEP_PROFILE = os.environ.get("SGLANG_HPU_STEP_PROFILE", "0") == "1"
+
+# Every step measured with the switch on is seconds long, and the statistics
+# path drops anything at or above this cap, so the cap has to move with the
+# switch or every sample vanishes (caveat 1.3 of the same notes).
+STEP_MAX_US = 2_000_000 if not _STEP_PROFILE else 2_000_000_000
 
 # Min wall-clock between load publishes on the stalled no-batch path, which
 # spins on_idle without sleeping. Bounds the O(queue) get_loads for both the
@@ -431,13 +447,21 @@ def _accumulate_decode_moment(
 
 _is_npu = is_npu()
 _is_hip = is_hip()
+# Gaudi's ``Stream.wait_stream`` is not a cheap event wait: it records an HPU
+# event, and ``HPUEvent::record`` calls ``JoinAllThreads``, draining the whole
+# pipeline. The overlap scheduler calls it once per decode step, so on HPU the
+# "overlapped" result copy serialises the step. See the call site in ``run_batch``.
+_is_hpu = is_hpu()
+
+
+#: Which of the status publish's outcomes have already been reported, so each is said once rather than every step.
+_STATUS_REPORTED: dict[str, bool] = {}
 
 
 class Scheduler(
     SchedulerDisaggregationDecodeMixin,
     SchedulerDisaggregationPrefillMixin,
     SchedulerMultiplexMixin,
-    SchedulerPPMixin,
     SchedulerDllmMixin,
     SchedulerMlxOverlapMixin,
 ):
@@ -460,10 +484,25 @@ class Scheduler(
         # Keep __init__ as an orchestrator: sequence init_* and maybe_init_* calls
         # with minimal glue. Move substantial component-specific logic into
         # dedicated methods instead of adding inline blocks here.
+        # The TP2 x PP2 serving path is archived (devtools/hpu/archived/README.md): DP-X - one card a process, tp 1,
+        # pp 1 - is the only layout.  The launcher refuses anything else, and this refuses it again for a ServerArgs
+        # built directly, so a pipeline-parallel request fails with this sentence rather than with an AttributeError
+        # from a mixin that no longer exists.
+        if get_parallel().pp_size > 1:
+            raise RuntimeError(
+                "the TP2 x PP2 serving path is archived: this build serves DP-X only (tp-size 1, pp-size 1, "
+                "one card a process).  See devtools/hpu/archived/README.md."
+            )
         self.init_startup_timing_begin()
         self.is_initializing = True
         # init_soft_watchdog starts a daemon thread that reads these on its first tick.
         self.forward_ct: int = 0
+        # The status page's duty cycle: forward time accumulated since this process started, and the interval it is divided
+        # by.  Initialised here because `run_batch` accumulates on the first step, long before the first publish
+        # (SERVING_PERFORMANCE.md 627).
+        self._dsv41_forward_seconds: float = 0.0
+        self._dsv41_forward_at_last: float = 0.0
+        self._dsv41_compute_since: float | None = None
         # Prefill tokens processed so far; used as the aging axis for the HRRN scheduling policy. Reqs snapshot this at waiting_queue entry.
         self.processed_tokens_counter: int = 0
         self.cur_batch_for_debug: Optional[ScheduleBatch] = None
@@ -518,6 +557,7 @@ class Scheduler(
 
         # Init model configs
         self.init_model_config()
+        self.init_rope_window()
 
         # Init ZBAL, switch allocator should before any torch alloc action
         self.init_zbal_on_npu()
@@ -778,6 +818,13 @@ class Scheduler(
                 if get_exec().dllm.dllm_algorithm is not None
                 else None
             )
+
+    def init_rope_window(self):
+        """Per-request native or YaRN rope for a YaRN-extended M-RoPE model; None for any other."""
+        self.rope_window = RopeWindow.from_text_config(
+            text_config=self.model_config.hf_text_config,
+            model_is_mrope=self.model_config.model_is_mrope,
+        )
 
     def init_metrics_collector(self) -> None:
         self.metrics_collector_context = SchedulerMetricsCollector.init_new(
@@ -1082,10 +1129,25 @@ class Scheduler(
             self.draft_worker.init_attention_backends()
 
     def init_all_cuda_graphs(self):
-        """Capture cuda graphs for all workers."""
-        self.tp_worker.init_cuda_graphs()
+        """Capture cuda graphs for all workers.
+
+        **The workers default `capture_decode_cuda_graph` to `True`, so this caller
+        has to consult the configuration rather than rely on that default.** A
+        deployment that passes `--cuda-graph-backend-decode=disabled` (or the
+        deprecated `--disable-cuda-graph`, which maps to it) has said it does not
+        want device graphs; asking for them anyway reaches
+        `capture_cuda_graphs`, which refuses on a platform with no capture path --
+        on Gaudi, correctly, and with a message that names the flag the caller
+        already passed.
+        """
+        from sglang.srt.model_executor.cuda_graph_config import (
+            cuda_graph_fully_disabled,
+        )
+
+        capture = not cuda_graph_fully_disabled()
+        self.tp_worker.init_cuda_graphs(capture_decode_cuda_graph=capture)
         if self.draft_worker is not None:
-            self.draft_worker.init_cuda_graphs()
+            self.draft_worker.init_cuda_graphs(capture_decode_cuda_graph=capture)
 
     def init_model_worker(self):
         # Load model weights.
@@ -1883,8 +1945,8 @@ class Scheduler(
                     self.device_module, (self.forward_stream,)
                 )
         # The global WAR barrier fences the scheduler's next shared-buffer write
-        # on the previous forward's read of the unified memory pool.
-        self._war_barrier_enabled = is_cuda() or envs.SGLANG_ENABLE_WAR_BARRIER.get()
+        # on the previous forward's read of the unified memory pool; HPU overlap scheduling shares that hazard.
+        self._war_barrier_enabled = is_cuda() or _is_hpu or envs.SGLANG_ENABLE_WAR_BARRIER.get()
         with self.device_module.StreamContext(self.schedule_stream):
             self.metrics_reporter.start_scheduler_time_accounting()
             dispatch_event_loop(self)
@@ -1909,8 +1971,15 @@ class Scheduler(
             if self.gracefully_exit:
                 break
 
+            # The phase clocks are read on the serving rank and only when the
+            # switch is on; with it off every line below is one boolean test.
+            profile = _STEP_PROFILE and get_parallel().attn_tp_rank == 0
+            loop_t0 = time.perf_counter_ns() if profile else 0
+            cpu_t0 = time.process_time_ns() if profile else 0
+
             # Receive requests
             self.ingest_requests()
+            recv_ns = time.perf_counter_ns() if profile else 0
             if self._engine_paused:
                 self._record_scheduler_state_for_paused_engine()
                 continue
@@ -1922,11 +1991,18 @@ class Scheduler(
             self.running_batch = plan.running_batch
             batch = plan.batch_to_run
             self.cur_batch_for_debug = batch
+            sched_ns = time.perf_counter_ns() if profile else 0
 
+            dispatch_us = drain_us = 0
             # Launch the current batch
             if batch:
                 result = self.run_batch(batch)
+                result_ns = time.perf_counter_ns() if profile else 0
+                if profile:
+                    dispatch_us = self._step_dispatch_us
+                    drain_us = self._step_drain_us
                 self.process_batch_result(batch, result)
+                processed_ns = time.perf_counter_ns() if profile else 0
             else:
                 # When the server is idle, do self-check and re-init some states.
                 self._sched_idled = True
@@ -1936,6 +2012,26 @@ class Scheduler(
             self.last_batch = batch
             if envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.get():
                 self.invariant_checker.self_check_during_busy()
+
+            if profile and batch:
+                glue_ns = time.perf_counter_ns()
+                logger.info(
+                    "STEP_PROFILE iter=%s mode=%s bs=%s recv_us=%d sched_us=%d "
+                    "dispatch_us=%d drain_us=%d result_us=%d glue_us=%d "
+                    "cpu_us=%d wall_us=%d rid=%s",
+                    batch.forward_iter,
+                    "decode" if batch.forward_mode.is_decode() else "extend",
+                    len(batch.reqs),
+                    (recv_ns - loop_t0) // 1000,
+                    (sched_ns - recv_ns) // 1000,
+                    dispatch_us,
+                    drain_us,
+                    (processed_ns - result_ns) // 1000,
+                    (glue_ns - processed_ns) // 1000,
+                    (time.process_time_ns() - cpu_t0) // 1000,
+                    (glue_ns - loop_t0) // 1000,
+                    batch.reqs[0].rid if batch.reqs else None,
+                )
 
     @DynamicGradMode()
     def event_loop_overlap(self):
@@ -2514,10 +2610,9 @@ class Scheduler(
 
     def init_req_max_new_tokens(self, req):
         input_len = len(req.origin_input_ids)
+        requested_max_new_tokens = req.sampling_params.max_new_tokens
         max_new_tokens = (
-            req.sampling_params.max_new_tokens
-            if req.sampling_params.max_new_tokens is not None
-            else 1 << 30
+            requested_max_new_tokens if requested_max_new_tokens is not None else 1 << 30
         )
         if self.max_new_tokens_limit is not None and self.max_new_tokens_limit > 0:
             if max_new_tokens > self.max_new_tokens_limit:
@@ -2560,6 +2655,8 @@ class Scheduler(
         # would suppress EOS for the whole generation. Restore the invariant.
         if req.sampling_params.min_new_tokens > req.sampling_params.max_new_tokens:
             req.sampling_params.min_new_tokens = req.sampling_params.max_new_tokens
+        if self.rope_window is not None and not req.finished():
+            self.rope_window.assign(req, requested_max_new_tokens)
 
     def _process_and_broadcast_mm_inputs(
         self,
@@ -3641,6 +3738,9 @@ class Scheduler(
     def get_next_batch_to_run(
         self, running_batch: ScheduleBatch, last_batch: Optional[ScheduleBatch]
     ) -> NextBatchPlan:
+        from sglang.srt.hardware_backend.hpu.lazy import flush_lazy_graph as _fl
+
+        _fl("B-preplan")
         self.process_pending_chunked_abort()
         self._process_hicache_events()
 
@@ -3723,6 +3823,8 @@ class Scheduler(
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch)
         elif self._should_defer_prefill():
+            if _is_hpu:
+                self._hpu_trace_prefill_exit("prefill deferred (interval)", running_batch)
             new_batch = None
         else:
             prefill_plan = self.get_new_batch_prefill(running_batch)
@@ -3795,11 +3897,74 @@ class Scheduler(
             available - self.beam_coordinator.pending_member_rows(active_batch), 0
         )
         res = min(pp_budget, available)
+        if _is_hpu and get_parallel().pp_size > 1:
+            res = min(res, self._hpu_pp_admission_budget())
         if beam_width is not None:
             # A beam candidate owns beam_width rows once decoding.
             res = min(res, available // beam_width)
 
         return res
+
+    def _hpu_resume_parked_chunked_req(self) -> bool:
+        """Resume the prompt `_hpu_park_chunked_req` parked, the round after the short prompts ran; before the
+        planner's early exits, which see no chunked request while one is parked (it was never resumed once the queue
+        emptied). Waits while another prompt is mid-chunk: a short round can leave its own chunked request, which must
+        finish first (replacing it lost that request). Returns whether it resumed."""
+        parked = getattr(self, "_hpu_parked_chunked_req", None)
+        if parked is None or self.chunked_req is not None:
+            return False
+        self.chunked_req, self._hpu_parked_chunked_req = parked, None
+        return True
+
+    def _hpu_park_chunked_req(self, chunk_tokens: int, resumed: bool) -> None:
+        """Gaudi DSV4.1: let short prompts run between two chunks of a long one.
+
+        A chunked prompt takes the whole chunk budget under FCFS (shortest-prefill-first needs the prefix cache this
+        model runs without), so a prompt waiting behind it would wait out the whole long prefill (57 s behind 150k,
+        SERVING_PERFORMANCE.md 455).  When a waiting prompt fits in one chunk, the chunked request sits this round out
+        - its finished chunks are cached, so it resumes where it stopped - and the waiting prompts that fit run
+        together, each over its own state.  At most every other round (never in the round it resumed), so a stream of
+        short prompts cannot starve the long one.
+        """
+        if resumed or getattr(self, "_hpu_parked_chunked_req", None) is not None:
+            return
+        if not _is_hpu or self.chunked_req is None or self.max_running_requests < 2:
+            return
+        if any(
+            len(req.origin_input_ids) <= chunk_tokens for req in self.waiting_queue if req is not self.chunked_req
+        ):
+            self._hpu_parked_chunked_req, self.chunked_req = self.chunked_req, None
+
+    def _hpu_trace_prefill_exit(self, reason: str, running_batch) -> None:
+        from sglang.srt.hardware_backend.hpu import decode_pull as _dp
+
+        if _dp.tracing():
+            _dp.trace(
+                f"prefill planner exit: {reason} waiting={[r.rid[-6:] for r in self.waiting_queue]} "
+                f"running={[(r.rid[-6:], r.finished()) for r in running_batch.reqs]} "
+                f"chunked={self.chunked_req.rid[-6:] if self.chunked_req else None} "
+                f"alloc={self.get_num_allocatable_reqs(len(running_batch.reqs), running_batch=running_batch)}"
+            )
+
+    def _hpu_pp_admission_budget(self) -> int:
+        """Requests Gaudi may still admit across all PP microbatches.
+
+        The per-microbatch budget lets each microbatch hold ``pp_max_micro_batch_size`` requests, so two stages admit
+        two requests; Gaudi's DSV4 attention keeps one sequence's state, and a second request's prefill beside a
+        running one broke the PP result relay (SERVING_PERFORMANCE.md 439).  Count the distinct requests in flight -
+        running, launched and chunked - against ``max_running_requests``.
+        """
+        if envs.SGLANG_HPU_PP_SINGLE_BATCH.get() and self.__dict__.get("_pp_current_mb", 0) != 0:
+            # One batch of all running requests: only microbatch 0 admits (493).
+            return 0
+        in_flight = set()
+        for batch in list(getattr(self, "running_mbs", None) or []) + list(getattr(self, "mbs", None) or []):
+            if batch is not None:
+                in_flight.update(req.rid for req in batch.reqs)
+        for chunked in (self.chunked_req, getattr(self, "_hpu_parked_chunked_req", None)):
+            if chunked is not None:
+                in_flight.add(chunked.rid)
+        return max(self.max_running_requests - len(in_flight), 0)
 
     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
         prefill_delayer_single_pass = None
@@ -3843,9 +4008,12 @@ class Scheduler(
             # Reset batch_is_full to try preemption with a prefill adder.
             running_batch.batch_is_full = False
 
+        resumed = self._hpu_resume_parked_chunked_req()
         if (
             running_batch.batch_is_full or len(self.waiting_queue) == 0
         ) and self.chunked_req is None:
+            if _is_hpu and self.waiting_queue:
+                self._hpu_trace_prefill_exit(f"batch_is_full={running_batch.batch_is_full}", running_batch)
             return None, running_batch
 
         running_bs = len(running_batch.reqs)
@@ -3860,6 +4028,8 @@ class Scheduler(
                 ),
             )
         ):
+            if _is_hpu:
+                self._hpu_trace_prefill_exit("min_free_slots_delayer", running_batch)
             return None, running_batch
 
         # Ignore the check if self.chunked_req is not None.
@@ -3873,6 +4043,8 @@ class Scheduler(
             and not self.enable_priority_preemption
         ):
             running_batch.batch_is_full = True
+            if _is_hpu:
+                self._hpu_trace_prefill_exit("no allocatable reqs", running_batch)
             return None, running_batch
 
         # Get priority queue
@@ -3923,6 +4095,7 @@ class Scheduler(
             prefill_tile_block_m=prefill_tile_block_m,
         )
 
+        self._hpu_park_chunked_req(chunked_prefill_size, resumed=resumed)
         if self.chunked_req is not None:
             self.chunked_req.init_next_round_input()
             adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
@@ -4043,6 +4216,20 @@ class Scheduler(
                 # pre-existing from a session). Session-held slots have their own
                 # lifecycle and freeing them here causes double-free.
                 added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
+                if not added and _is_hpu:
+                    from sglang.srt.hardware_backend.hpu import decode_pull as _dp
+
+                    if _dp.tracing():
+                        _dp.trace(
+                            f"prefill refused rid={req.rid[-6:]} res={res.name} "
+                            f"extend={getattr(getattr(req, 'extend_range', None), 'length', None)} "
+                            f"input={len(req.origin_input_ids)} prefix={len(req.prefix_indices)} "
+                            f"rem_total={getattr(adder, 'rem_total_tokens', None)} "
+                            f"cur_rem={getattr(adder, 'cur_rem_tokens', None)} rem_input={getattr(adder, 'rem_input_tokens', None)} "
+                            f"rem_chunk={getattr(adder, 'rem_chunk_tokens', None)} can_run={len(adder.can_run_list)} "
+                            f"running={[(r.rid[-6:], r.sampling_params.max_new_tokens - len(r.output_ids), r.sampling_params.ignore_eos, r.finished()) for r in running_batch.reqs]} "
+                            f"kv_avail={self.token_to_kv_pool_allocator.available_size()}"
+                        )
                 if not added:
                     # init_next_round_input() may stage deferred Mamba COW/clear
                     # metadata before add_one_req() rejects the request.
@@ -4061,6 +4248,8 @@ class Scheduler(
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
         if len(can_run_list) == 0:
+            if _is_hpu:
+                self._hpu_trace_prefill_exit("adder admitted none", running_batch)
             return None, running_batch
 
         can_run_set = set(can_run_list)
@@ -4106,6 +4295,9 @@ class Scheduler(
             )
 
         new_batch.prepare_for_extend()
+        from sglang.srt.hardware_backend.hpu.lazy import flush_lazy_graph as _fl2
+
+        _fl2("C-postprepare")
 
         if self.tp_worker.model_runner.prefill_aware_swa:
             for req in can_run_list:
@@ -4338,6 +4530,9 @@ class Scheduler(
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[GenerationBatchResult, EmbeddingBatchResult]:
         """Run a batch."""
+        from sglang.srt.hardware_backend.hpu.lazy import flush_lazy_graph as _fl3
+
+        _fl3("D-runbatch")
         self.metrics_reporter.record_scheduler_active()
         self.forward_ct += 1
         batch.forward_iter = self.forward_ct
@@ -4397,7 +4592,9 @@ class Scheduler(
                         fwd_kwargs = {}
                         if not batch.spec_algorithm.is_none():
                             fwd_kwargs["on_publish"] = partial(
-                                self.future_map.publish, future_indices
+                                self.future_map.publish,
+                                future_indices,
+                                future_indices_cpu=batch.req_pool_indices_cpu,
                             )
                             # Grammar-overlap-capable workers advance the grammar FSM
                             # inside verify() before building the bitmask; hand them the
@@ -4409,9 +4606,14 @@ class Scheduler(
                                 )
 
                         # FIXME: pp is not compatible with overlap
+                        _dsv41_forward_ts = time.perf_counter()
                         batch_result = self.model_worker.forward_batch_generation(
                             batch, **fwd_kwargs
                         )
+                        # The status page's "compute util" is this: the share of wall time the device spent inside the
+                        # model call.  Measured here rather than inferred from token rates, which mix queueing in
+                        # (SERVING_PERFORMANCE.md 625).
+                        self._dsv41_forward_seconds += time.perf_counter() - _dsv41_forward_ts
                         if batch.spec_algorithm.is_none():
                             self.future_map.publish(future_indices, batch.seq_lens + 1)
                         # Park any refs the worker wants kept alive 2 iters
@@ -4441,7 +4643,7 @@ class Scheduler(
                             self._relay_forward_payload(
                                 batch, future_indices, batch_result
                             )
-                            if _is_hip:
+                            if _is_hip or _is_hpu:
                                 # Cross-stream sync costs more than the tiny D2H it
                                 # overlaps.
                                 batch_result.copy_to_cpu(
@@ -4484,11 +4686,6 @@ class Scheduler(
                 # the rebuild below swaps it for this round's verify input, so
                 # hold on to it and put it back once the forward is done.
                 relay_input = batch.spec_info if is_verify_round else None
-                if is_verify_round:
-                    # PP+spec decode: every stage rebuilds the same verify
-                    # input from relayed per-req state (draft lives on the
-                    # last stage only).
-                    self._pp_spec_rebuild_verify_input(batch)
                 if not self.pp_group.is_last_rank:
                     # PP+spec: non-last stages run only their model chunk on
                     # the verify-shaped batch; sampling, accept and draft all
@@ -4583,9 +4780,21 @@ class Scheduler(
                     else {}
                 )
                 resolve_forward_inputs(batch, self.future_map)
+                # Enqueue against drain: the call returns once the host has
+                # handed the step over, so the gated synchronize behind it is
+                # the device backlog the step has to absorb somewhere.
+                profiled = _STEP_PROFILE and get_parallel().attn_tp_rank == 0
+                if profiled:
+                    dispatch_t0 = time.perf_counter_ns()
                 batch_result = self.model_worker.forward_batch_generation(
                     batch, **kwargs
                 )
+                if profiled:
+                    dispatch_t1 = time.perf_counter_ns()
+                    self.device_module.synchronize()
+                    drain_t1 = time.perf_counter_ns()
+                    self._step_dispatch_us = (dispatch_t1 - dispatch_t0) // 1000
+                    self._step_drain_us = (drain_t1 - dispatch_t1) // 1000
                 if batch_result.has_sampled_token_ids:
                     # Non-spec: relay via future_map, gathered next iter.
                     self._relay_forward_payload(
@@ -4758,12 +4967,126 @@ class Scheduler(
         if batch_result.logits_output is not None:
             batch_result.logits_output.next_token_logits = None
 
+    def _dsv41_device_and_compute(self) -> dict:
+        """This card's VRAM utilisation and its forward duty cycle since the last publish.
+
+        VRAM is the device's own report (``mem_get_info``), and the cycle is forward time over wall time - both measured,
+        neither inferred from a token rate that would fold queueing into "compute" (SERVING_PERFORMANCE.md 625).
+        """
+        device, compute = {}, {}
+        try:
+            free_bytes, total_bytes = torch.hpu.mem_get_info()
+            used_bytes = max(0, int(total_bytes) - int(free_bytes))
+            device = {
+                "vram_used_gb": used_bytes / 1e9,
+                "vram_total_gb": int(total_bytes) / 1e9,
+                "vram_util": 0.0 if total_bytes <= 0 else used_bytes / int(total_bytes),
+            }
+        except Exception as exc:  # noqa: BLE001 - a status publish must never fail a step
+            if not _STATUS_REPORTED.get("device"):
+                _STATUS_REPORTED["device"] = True
+                logger.warning("DSV4.1 status: device memory is unreadable: %s", exc)
+        try:
+            now = time.perf_counter()
+            since = getattr(self, "_dsv41_compute_since", None)
+            if since is not None and now > since:
+                busy = (self._dsv41_forward_seconds - self._dsv41_forward_at_last) / (now - since)
+                compute = {"busy": max(0.0, min(1.0, busy))}
+            self._dsv41_forward_at_last = self._dsv41_forward_seconds
+            self._dsv41_compute_since = now
+        except Exception:  # noqa: BLE001 - the first publish has no interval to divide by
+            pass
+        return {**device, **compute}
+
+    def _dsv41_kv_tier_pages(self) -> dict:
+        """This process's KV host and storage page counts, or an empty dict when it holds neither.
+
+        HiCache owns both: the controller's host pool is the RAM tier, and its storage backend is the disk tier.  Reading
+        them here keeps the payload's numbers the caches' own accounting rather than a second measurement
+        (SERVING_PERFORMANCE.md 596).
+        """
+        pages = {}
+        controller = getattr(getattr(self, "tree_cache", None), "cache_controller", None)
+        if controller is None:
+            return pages
+        try:
+            from sglang.srt.hardware_backend.hpu.dsv4.geometry import PAGE_TOKENS
+
+            host_pool = getattr(
+                getattr(getattr(controller, "mem_pool_host", None), "anchor_entry", None), "host_pool", None
+            )
+            if host_pool is not None:
+                host_tokens = int(host_pool.size) - int(host_pool.available_size())
+                pages["ram_pages"] = max(0.0, host_tokens) / PAGE_TOKENS
+            storage = getattr(controller, "storage_backend", None)
+            evictor = getattr(storage, "_evictor", None)
+            if evictor is not None:
+                pages["disk_pages"] = float(evictor.entry_count())
+        except Exception as exc:  # noqa: BLE001 - a status publish must never fail a step
+            if not _STATUS_REPORTED.get("tiers"):
+                _STATUS_REPORTED["tiers"] = True
+                logger.warning("DSV4.1 status: KV tier counters are unavailable: %s", exc)
+        return pages
+
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_BATCH_RESULT)
+    def _publish_dsv41_status(self, batch) -> None:
+        """Publish this card's expert-cache status on the step tick, when a cache and a status directory are configured.
+
+        The runtime lives on the model, so it is the same object in this process as in the loader.  ``due`` owns the
+        cadence (every ``publish_every`` steps, at most once a second), which is why this can be called for every batch:
+        the inputs below, a device query among them, are gathered only on a step that publishes.  It reads the store's
+        own accounting - nothing here invents a number.  ``kv`` carries the device tier only: the host and disk
+        tiers belong to the ``hpu_state`` pools, which this loop does not hold (devtools/hpu/README.md states that gap).
+        """
+        model = getattr(getattr(self.tp_worker, "model_runner", None), "model", None)
+        runtime = getattr(model, "_dsv41_expert_runtime", None)
+        if runtime is None:
+            # Said once, not every step: a status surface that is silently absent is the failure mode this module exists
+            # to avoid (SERVING_PERFORMANCE.md 587).
+            if not _STATUS_REPORTED.get("absent"):
+                _STATUS_REPORTED["absent"] = True
+                logger.info("DSV4.1 status: no expert runtime on the model, so nothing is published")
+            return
+        if not runtime.due():
+            return
+        requests = {
+            "active": float(len(getattr(batch, "reqs", []) or [])),
+            "tokens": float(sum(getattr(req, "seqlen", 0) for req in getattr(batch, "reqs", []) or [])),
+        }
+        kv = {}
+        allocator = getattr(self, "token_to_kv_pool_allocator", None)
+        total = int(getattr(self, "max_total_num_tokens", 0) or 0)
+        if allocator is not None and total > 0:
+            from sglang.srt.hardware_backend.hpu.dsv4.geometry import PAGE_TOKENS
+
+            used = total - int(allocator.available_size())
+            kv["vram_pages"] = max(0.0, used) / PAGE_TOKENS
+        # The RAM and disk tiers, when this process holds them.  A tier that is not reachable is *left out* rather than
+        # reported as zero - "unknown" and "empty" are different statements, and the page renders the first as a dash
+        # (SERVING_PERFORMANCE.md 596).  The two counters are the pools' own accounting, like the vram one.
+        kv.update(self._dsv41_kv_tier_pages())
+        kv = kv or None
+        device = self._dsv41_device_and_compute()
+        try:
+            runtime.publish(kv=kv, requests=requests, device=device)
+        except Exception as exc:  # noqa: BLE001 - a status publish must never fail a step
+            if not _STATUS_REPORTED.get("failed"):
+                _STATUS_REPORTED["failed"] = True
+                logger.warning("DSV4.1 status: the publish failed and will not be relied on: %s", exc)
+            return
+        if not _STATUS_REPORTED.get("published"):
+            _STATUS_REPORTED["published"] = True
+            logger.info("DSV4.1 status: publishing the card status to %s", runtime.status_dir)
+
     def process_batch_result(
         self,
         batch: ScheduleBatch,
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
     ):
+        # Both loops (normal and overlap) come through here, which is why the status publish lives here rather than at a
+        # call site in one of them: the first attempt sat in event_loop_normal and never ran under the overlap loop the
+        # server actually uses (SERVING_PERFORMANCE.md 587).
+        self._publish_dsv41_status(batch)
         # Flush async trace ops here: in overlap mode this CPU work runs while
         # the next batch's GPU forward is in flight, giving free overlap.
         flush_trace_batch(batch.reqs)
@@ -4775,6 +5098,27 @@ class Scheduler(
             force=batch.forward_mode.is_extend(),
             snapshot=snapshot,
         )
+
+        # The forward has returned and its result tensors are about to be read on
+        # the host - ``next_token_ids.tolist()`` in
+        # ``batch_result_processor.process_batch_result_prefill`` is the first of
+        # them.  A host read of a device value forces a sync, and a sync
+        # *validates* the pending lazy graph; if that graph still holds an
+        # unbound input, the frontend raises
+        #
+        #   MODULE:PT_LAZY Error, ValidateSyncInputTensors tensor_data is empty.
+        #   irValue:id_1169784_logits_processor/hpu__input ... Has Value: 0
+        #
+        # at whichever line happened to read first, which is how a lazy boot
+        # stopped in the scheduler rather than anywhere that named the model
+        # operation responsible (STEP_LATENCY_NOTES.md 6.46).  Bounding the graph
+        # here uses the mechanism this file already uses at every other boundary
+        # - "B-preplan", "C-postprepare", "D-runbatch", "E-preinitnew" - and
+        # keeps the forward's graph from being validated by a host read that is
+        # not about it.
+        from sglang.srt.hardware_backend.hpu.lazy import flush_lazy_graph as _fl5
+
+        _fl5("F-postforward")
 
         if batch.forward_mode.is_decode():
             self.batch_result_processor.process_batch_result_decode(batch, result)
@@ -5018,7 +5362,7 @@ class Scheduler(
             and not self.dllm_manager.any_staging_reqs()
             and (self.last_batch is None or self.last_batch.is_empty())
             and (not self.enable_overlap or len(self.result_queue) == 0)
-            and self._pp_microbatches_drained()
+            and True  # single stage: nothing to drain (the PP path is archived)
         )
 
         # Waiting queues: waiting + bootstrapping + preallocation + kv transfer (decode)
@@ -5960,7 +6304,9 @@ def _dispatch_event_loop_once(scheduler: Scheduler):
         else:
             scheduler.event_loop_normal_disagg_prefill()
     elif disaggregation_mode == DisaggregationMode.DECODE:
-        if get_parallel().pp_size > 1:
+        if get_parallel().pp_size > 1 and envs.SGLANG_HPU_PD_DECODE_PP_LOOP.get():
+            scheduler.event_loop_pp()
+        elif get_parallel().pp_size > 1:
             scheduler.event_loop_pp_disagg_decode()
         elif scheduler.enable_overlap:
             scheduler.event_loop_overlap_disagg_decode()
@@ -6054,6 +6400,11 @@ def run_scheduler_process(
             gpu_id=gpu_id,
         ),
     )
+    if _is_hpu:
+        from sglang.srt.platforms.hpu import expand_recipe_cache_rank
+
+        # Before any device call: the recipe cache path is read when the device is acquired.
+        expand_recipe_cache_rank(gpu_id)
     configure_scheduler_process(
         server_args,
         gpu_id,
@@ -6062,6 +6413,15 @@ def run_scheduler_process(
         display_moe_ep_rank=display_moe_ep_rank,
     )
     parent_process = psutil.Process().parent()
+    world_rank = spawn_world_rank(server_args, tp_rank=tp_rank, pp_rank=pp_rank)
+    # Gaudi: the rank's worker CPUs, when configured (1Cat's worker affinity).
+    hpu_cpu_affinity.bind_worker_process(world_rank)
+    if _is_hpu:
+        # ptrace is blocked on the Gaudi host, so a stuck worker is read with ``kill -USR1`` (all stacks to stderr).
+        import faulthandler
+        import signal
+
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
 
     # Set up tracing
     if get_observability().enable_trace:
@@ -6084,6 +6444,15 @@ def run_scheduler_process(
 
         # Send initialization info back to the parent process
         pipe_writer.send(scheduler.get_init_info())
+        hpu_cpu_affinity.bind_worker_threads(world_rank)
+        if _is_hpu:
+            hpu_keep_warm.maybe_start()
+        # The first decode steps compile and may start threads, which inherit the main thread's CPU.
+        resweep = threading.Timer(
+            180.0, hpu_cpu_affinity.bind_worker_threads, args=(world_rank,)
+        )
+        resweep.daemon = True
+        resweep.start()
 
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()

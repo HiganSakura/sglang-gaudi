@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import functools
+import json
 import math
+import os
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -230,4 +233,38 @@ class MiniMaxH3PartitionAdmissionStage(PipelineStage):
         return batch
 
 
-__all__ = ["MiniMaxH3PartitionAdmissionStage", "MiniMaxH3ReleaseMetadata"]
+@functools.lru_cache(maxsize=8)
+def _release_metadata_at(model_index_path: str) -> MiniMaxH3ReleaseMetadata:
+    with open(model_index_path, encoding="utf-8") as f:
+        return MiniMaxH3ReleaseMetadata.from_model_index(json.load(f))
+
+
+def minimax_h3_served_release_metadata() -> MiniMaxH3ReleaseMetadata | None:
+    """The release metadata (partition, tasks) of the model this server serves; None when no server
+    is configured (offline use without global server args)."""
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.admission import (
+        _served_model_dir,
+    )
+    from sglang.multimodal_gen.runtime.server_args import get_global_server_args
+
+    try:
+        get_global_server_args()
+    except ValueError:
+        return None
+    model_dir = _served_model_dir()
+    if not model_dir or not os.path.isdir(model_dir):
+        return None
+    return _release_metadata_at(os.path.join(model_dir, "model_index.json"))
+
+
+def minimax_h3_check_served_task(task: str | None) -> None:
+    """Refuses, before the job is queued, a task this server's partition does not serve (a ref2va
+    server never runs t2va, e.g. an images request): ValueError, answered as 400."""
+    if not task:
+        return
+    metadata = minimax_h3_served_release_metadata()
+    if metadata is not None:
+        metadata.canonical_task(task)
+
+
+__all__ = ["MiniMaxH3PartitionAdmissionStage", "MiniMaxH3ReleaseMetadata", "minimax_h3_check_served_task"]

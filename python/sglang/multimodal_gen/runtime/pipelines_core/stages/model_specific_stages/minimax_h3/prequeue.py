@@ -16,6 +16,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     MINIMAX_H3_MIN_DURATION_SECONDS,
     MINIMAX_H3_SUPPORTED_FPS,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.admission import (
+    minimax_h3_admit,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.material_io import (
     MINIMAX_H3_TEMP_DIRS_EXTRA_KEY,
     minimax_h3_cleanup_temp_dirs,
@@ -36,6 +39,8 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 
 MINIMAX_H3_PROBE_FACTS_EXTRA_KEY = "minimax_h3_probe_facts_by_condition"
 MINIMAX_H3_RESOLVED_MATERIAL_SHAPES_EXTRA_KEY = "minimax_h3_resolved_material_shapes"
+# What admission changed to fit the job on this server (admission.MiniMaxH3Fit), shown in VideoResponse.
+MINIMAX_H3_ADMISSION_FIT_EXTRA_KEY = "minimax_h3_admission_fit"
 
 
 def _replace_plan_shape(
@@ -268,6 +273,7 @@ def minimax_h3_prepare_for_queue(batch: Any) -> MiniMaxH3ResolvedPlan:
             )
 
         material_shapes: dict[int, dict[str, Any]] = {}
+        image_sources: dict[int, tuple[float, float]] = {}
         for material in plan.materials:
             condition_index = int(material.condition_index)
             if material.material_chain == "image.target_canvas":
@@ -313,15 +319,27 @@ def minimax_h3_prepare_for_queue(batch: Any) -> MiniMaxH3ResolvedPlan:
                     width=width,
                     height=height,
                 )
+                image_sources[condition_index] = (width, height)
             else:
                 continue
             resolved = dict(resolved)
             resolved["condition_index"] = condition_index
             material_shapes[condition_index] = resolved
-        batch.extra[MINIMAX_H3_RESOLVED_MATERIAL_SHAPES_EXTRA_KEY] = material_shapes
 
         work_frames = _resolved_work_frame_count(plan, shape, probe_facts)
         resolved_plan = _replace_plan_shape(plan, shape)
+        material_shapes, fitted = minimax_h3_admit(
+            plan=resolved_plan,
+            shape=shape,
+            probe_facts=probe_facts,
+            material_shapes=material_shapes,
+            image_sources=image_sources,
+            fit=bool(batch.sampling_params.fit_references),
+            server_warmup=bool(batch.is_warmup or batch.extra.get("server_internal_prewarm")),
+        )
+        batch.extra[MINIMAX_H3_RESOLVED_MATERIAL_SHAPES_EXTRA_KEY] = material_shapes
+        if fitted is not None:
+            batch.extra[MINIMAX_H3_ADMISSION_FIT_EXTRA_KEY] = fitted
         batch.extra[MINIMAX_H3_RESOLVED_PLAN_EXTRA_KEY] = resolved_plan
         # Req delegates these fields to SamplingParams. Freezing them here makes
         # queue metadata and dynamic-batch signatures use the same final shape
@@ -340,6 +358,7 @@ def minimax_h3_prepare_for_queue(batch: Any) -> MiniMaxH3ResolvedPlan:
 
 
 __all__ = [
+    "MINIMAX_H3_ADMISSION_FIT_EXTRA_KEY",
     "MINIMAX_H3_PROBE_FACTS_EXTRA_KEY",
     "MINIMAX_H3_RESOLVED_MATERIAL_SHAPES_EXTRA_KEY",
     "minimax_h3_prepare_for_queue",

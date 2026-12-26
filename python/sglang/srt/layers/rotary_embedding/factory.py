@@ -13,6 +13,10 @@ from sglang.srt.layers.rotary_embedding.base import (
     LinearScalingRotaryEmbedding,
     RotaryEmbedding,
 )
+from sglang.srt.layers.rotary_embedding.dual_range import (
+    DualRangeMRotaryEmbedding,
+    native_rope_window,
+)
 from sglang.srt.layers.rotary_embedding.mrope import (
     MRotaryEmbedding,
     YaRNScalingMRotaryEmbedding,
@@ -345,7 +349,13 @@ def get_rope(
                     **_bailing_yarn_kwargs(rope_scaling, max_position),
                 )
             elif "mrope_section" in rope_scaling:
-                rotary_emb = YaRNScalingMRotaryEmbedding(
+                # A YaRN extension past the native window keeps the native rope for requests that fit in it.
+                rotary_cls = (
+                    DualRangeMRotaryEmbedding
+                    if native_rope_window(rope_scaling, max_position) is not None
+                    else YaRNScalingMRotaryEmbedding
+                )
+                rotary_emb = rotary_cls(
                     head_size,
                     rotary_dim,
                     original_max_position,

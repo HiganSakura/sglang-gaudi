@@ -94,6 +94,7 @@ ATTENTION_BACKEND_CHOICES = [
     "intel_amx",
     "ascend",
     "intel_xpu",
+    "hpu",
 ]
 
 # trtllm_mha is valid for decode-only dense-MQA drafts. DFLASH rejects it
@@ -124,6 +125,7 @@ DISAGG_TRANSFER_BACKEND_CHOICES = [
     "fake",
     "mori",
     "mooncake_tcp",
+    "hpu_state",
 ]
 
 GRAMMAR_BACKEND_CHOICES = ["xgrammar", "outlines", "llguidance", "none"]

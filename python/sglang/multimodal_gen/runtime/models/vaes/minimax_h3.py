@@ -15,6 +15,7 @@ from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_audio_vae import (
 from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae import (
     AutoencoderKLLegacy,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 
 
 class MiniMaxH3VideoVAE(AutoencoderKLLegacy, LayerwiseOffloadableModuleMixin):
@@ -75,6 +76,8 @@ class MiniMaxH3VideoVAE(AutoencoderKLLegacy, LayerwiseOffloadableModuleMixin):
             and bool(arch.vae_parallel_tiling),
             tile_size=int(arch.vae_tile_size),
             tile_overlap_min=int(arch.vae_tile_overlap_min),
+            # On Gaudi one batched decoder call over a rank's tiles: eager per-op cost made per-tile calls 2x slower.
+            stack_tiling=current_platform.is_hpu(),
             encoder_parallel=False,
             decoder_parallel=False,
             chunk_dim=int(arch.vae_chunk_dim),

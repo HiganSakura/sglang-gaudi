@@ -2,8 +2,9 @@ import functools
 import importlib
 import logging
 import math
+import os
 import threading
-from typing import Tuple
+from typing import Callable, Optional, Tuple
 
 import torch
 import triton
@@ -18,7 +19,7 @@ from sglang.srt.layers.attention.dsa.utils import is_dsa_prefill_cp_interleave
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.utils.common import strict_contiguous
 from sglang.srt.runtime_context import get_parallel, get_platform
-from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils import is_gfx95_supported, is_hip, is_hpu
 from sglang.srt.utils.common import is_gfx1250_supported
 
 logger = logging.getLogger(__name__)
@@ -477,6 +478,12 @@ def hc_split_sinkhorn(
             mixes.new_empty(b, s, hc_mult),
             mixes.new_empty(b, s, hc_mult),
             mixes.new_empty(b, s, hc_mult, hc_mult),
+        )
+    if is_hpu():
+        # Gaudi runs eager torch and has neither the TileLang nor the Triton
+        # runtime, so use the portable reference implementation.
+        return _hc_split_sinkhorn_torch(
+            mixes, hc_scale, hc_base, hc_mult, sinkhorn_iters, eps
         )
     if is_gfx1250_supported():
         # TileLang's CK-backed addressing doesn't compile on gfx1250; use the
@@ -2691,6 +2698,10 @@ def hc_combine(
     """Fused y[m, h] = sum_k pre[m, k] * x_flat[m, k*H + h]."""
     m = x_flat.shape[0]
     h = x_flat.shape[1] // hc
+    if is_hpu():
+        # Gaudi has no Triton backend; the reduction over the hc copies is a
+        # single elementwise multiply-reduce in eager torch.
+        return (x_flat.view(m, hc, h).float() * pre.unsqueeze(-1)).sum(1).to(out_dtype)
     y = torch.empty((m, h), dtype=out_dtype, device=x_flat.device)
     block_h = 1024
     _hc_combine_kernel[(m, triton.cdiv(h, block_h))](
@@ -2706,3 +2717,141 @@ def hc_combine(
         BLOCK_H=block_h,
     )
     return y
+
+
+# The native Gaudi mHC path for an enclosing decode capture.
+#
+# ``hc_split_sinkhorn`` and ``hc_combine`` both open with an ``is_hpu()`` probe,
+# which Dynamo refuses to trace and which is the decode step's largest source
+# of graph breaks.  Two ways of removing it were measured and rejected: caching
+# the probe lets the capture *compile* the 20-iteration Sinkhorn loop, which
+# moves where its arithmetic lands and garbles ``2+2=`` (6.19, 6.24); an opaque
+# Python op keeps the arithmetic but hands that loop back to eager dispatch,
+# 4.3x slower (6.34, 1315 ms against 300 ms).  These two functions are the
+# third shape - no probe, and the loop itself is the native
+# ``custom_deepseek_v4_sinkhorn4_gaudi2`` kernel, which the Habana backend can
+# lower as one node.  Measured against ``_hc_split_sinkhorn_torch`` on Gaudi2:
+# ``pre``/``post`` bit-identical, ``comb`` within 1.8e-7 (sub-ULP fp32), so the
+# served arithmetic does not move.
+_SINKHORN_OP_NAME = "custom_deepseek_v4_sinkhorn4_gaudi2"
+_SINKHORN_OP: Optional[Callable] = None
+_SINKHORN_RESOLVED = False
+# The native operator is ~1 ULP from torch by construction, and this model is
+# 1-ULP chaotic, so substituting it into the torch forward garbles the output
+# (``STEP_LATENCY_NOTES.md`` 6.35).  It is the right path for an *all*-native
+# forward (the reference engine) and stays off for this tree's served contract.
+_NATIVE_SINKHORN = os.environ.get("SGLANG_HPU_DSV4_NATIVE_SINKHORN", "0") == "1"
+# Diagnostic: compare the native result against the portable loop *inside the
+# served forward* and log the difference, for the first few calls.
+_SINKHORN_CHECK = os.environ.get("SGLANG_HPU_DSV4_SINKHORN_CHECK", "0") == "1"
+_SINKHORN_CHECKS = 0
+
+
+def _report_sinkhorn_check(mixes, hc_scale, hc_base, out, hc, sinkhorn_iters, eps):
+    """Log native-vs-portable parity on the model's own activations."""
+    global _SINKHORN_CHECKS
+    _SINKHORN_CHECKS += 1
+    if _SINKHORN_CHECKS > 8:
+        return
+    ref = _hc_split_sinkhorn_torch(
+        mixes, hc_scale, hc_base, hc, sinkhorn_iters, eps
+    )
+    diffs = [
+        (a.float() - b.float()).abs().max().item() for a, b in zip(ref, out)
+    ]
+    logger.info(
+        "SINKHORN_CHECK #%d mixes=%s dtype=%s scale=%s base=%s "
+        "dpre=%.3e dpost=%.3e dcomb=%.3e",
+        _SINKHORN_CHECKS,
+        tuple(mixes.shape),
+        mixes.dtype,
+        tuple(hc_scale.shape),
+        tuple(hc_base.shape),
+        diffs[0],
+        diffs[1],
+        diffs[2],
+    )
+
+
+def warm_hpu_sinkhorn() -> Optional[Callable]:
+    """Resolve the native Sinkhorn operator once, before any capture traces.
+
+    ``torch.ops`` cannot be walked inside a graph, so the handle is resolved
+    here and read as a global afterwards, exactly like the fused mHC gate
+    operator in ``deepseek_v4.py``.  Returns ``None`` when the extension is not
+    installed; the functions below then keep the portable loop.
+    """
+    global _SINKHORN_OP, _SINKHORN_RESOLVED
+    if _SINKHORN_RESOLVED:
+        return _SINKHORN_OP
+    _SINKHORN_RESOLVED = True
+    from sglang.srt.hardware_backend.hpu import native
+
+    try:
+        native.load()
+    except Exception:
+        logger.info(
+            "the native Gaudi DeepSeek-V4.1 extension is unavailable; the mHC "
+            "Sinkhorn keeps the portable loop"
+        )
+        return None
+    _SINKHORN_OP = getattr(torch.ops.custom_op, _SINKHORN_OP_NAME, None)
+    if _SINKHORN_OP is None:
+        logger.info(
+            "the native Gaudi extension does not register %s; the mHC Sinkhorn "
+            "keeps the portable loop",
+            _SINKHORN_OP_NAME,
+        )
+    return _SINKHORN_OP
+
+
+def hpu_hc_split_sinkhorn(
+    mixes: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    hc_mult: int = 4,
+    sinkhorn_iters: int = 20,
+    eps: float = 1e-6,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Gaudi ``hc_split_sinkhorn`` with the native kernel and no host probe."""
+    b, s, _ = mixes.size()
+    hc = hc_mult
+    if (
+        _SINKHORN_OP is None
+        or not _NATIVE_SINKHORN
+        or hc != 4
+        or sinkhorn_iters != 20
+        or eps != 1e-6
+        or not 0 < b * s <= 8192
+    ):
+        # The operator pins 4x4, 20 iterations and eps 1e-6.  The guard is on
+        # Python scalars and a shape, so Dynamo resolves it at trace time and
+        # never sees a host probe.
+        return _hc_split_sinkhorn_torch(
+            mixes, hc_scale, hc_base, hc_mult, sinkhorn_iters, eps
+        )
+    flat = mixes.reshape(-1, (2 + hc) * hc).float()
+    scale = hc_scale.float()
+    base = hc_base.float()
+    pre = torch.sigmoid(flat[:, :hc] * scale[0] + base[:hc]) + eps
+    post = 2 * torch.sigmoid(flat[:, hc : 2 * hc] * scale[1] + base[hc : 2 * hc])
+    comb = (flat[:, 2 * hc :] * scale[2] + base[2 * hc :]).reshape(-1, hc, hc)
+    comb = torch.softmax(comb, -1) + eps
+    comb = _SINKHORN_OP(comb.contiguous())
+    out = (
+        pre.reshape(b, s, hc).to(mixes.dtype),
+        post.reshape(b, s, hc).to(mixes.dtype),
+        comb.reshape(b, s, hc, hc).to(mixes.dtype),
+    )
+    if _SINKHORN_CHECK:
+        _report_sinkhorn_check(mixes, hc_scale, hc_base, out, hc, sinkhorn_iters, eps)
+    return out
+
+
+def hpu_hc_combine(
+    x_flat: torch.Tensor, pre: torch.Tensor, hc: int, out_dtype: torch.dtype
+) -> torch.Tensor:
+    """Gaudi ``hc_combine`` with no host probe."""
+    m = x_flat.shape[0]
+    h = x_flat.shape[1] // hc
+    return (x_flat.view(m, hc, h).float() * pre.unsqueeze(-1)).sum(1).to(out_dtype)

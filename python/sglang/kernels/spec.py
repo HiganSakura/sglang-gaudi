@@ -58,6 +58,7 @@ class DeviceType(str, Enum):
     CUDA = "cuda"
     HIP = "hip"
     NPU = "npu"  # Ascend NPU (torch_npu / sgl_kernel_npu)
+    HPU = "hpu"  # Habana Gaudi (torch.hpu; the Triton Gaudi2 backend)
     CPU = "cpu"
     # TODO(RFC #29630): XPU / MUSA / ... as backends land.
 
@@ -88,6 +89,10 @@ class PlatformInfo(msgspec.Struct, frozen=True):
     def is_hip(self) -> bool:
         return self.device_type == "hip"
 
+    @property
+    def is_hpu(self) -> bool:
+        return self.device_type == "hpu"
+
     @classmethod
     def detect(cls) -> PlatformInfo:
         """Build a :class:`PlatformInfo` from the current process.
@@ -106,6 +111,15 @@ class PlatformInfo(msgspec.Struct, frozen=True):
             npu = getattr(torch, "npu", None)
             if npu is not None and npu.is_available():
                 return cls(device_type="npu")
+            # Habana Gaudi. ``torch.hpu`` only exists once the Habana torch
+            # backend has been registered, so the probe is defensive. This
+            # branch must precede the CUDA one: a Gaudi host has no
+            # ``torch.cuda`` device, and without it ``detect()`` returns the
+            # default CPU platform, which would make every CPU-gated backend
+            # look eligible on HPU.
+            hpu = getattr(torch, "hpu", None)
+            if hpu is not None and hpu.is_available():
+                return cls(device_type="hpu")
             if torch.cuda.is_available():
                 major, minor = torch.cuda.get_device_capability()
                 return cls(
@@ -131,9 +145,9 @@ class CapabilityRequirement(msgspec.Struct, frozen=True):
     (``min_cuda_arch`` / ``max_cuda_arch`` apply only when ``device == CUDA``).
 
     The device-only cases are so common that they are exposed as class constants
-    (``CapabilityRequirement.CUDA`` / ``.HIP`` / ``.NPU``); use :meth:`cuda` for an
-    arch-bounded CUDA requirement (e.g. ``CapabilityRequirement.cuda(
-    min_sm=(10, 0))`` for SM100+).
+    (``CapabilityRequirement.CUDA`` / ``.HIP`` / ``.NPU`` / ``.HPU``); use
+    :meth:`cuda` for an arch-bounded CUDA requirement (e.g.
+    ``CapabilityRequirement.cuda(min_sm=(10, 0))`` for SM100+).
     """
 
     device: DeviceType
@@ -145,6 +159,7 @@ class CapabilityRequirement(msgspec.Struct, frozen=True):
     CUDA: ClassVar[CapabilityRequirement]
     HIP: ClassVar[CapabilityRequirement]
     NPU: ClassVar[CapabilityRequirement]
+    HPU: ClassVar[CapabilityRequirement]
 
     @classmethod
     def cuda(
@@ -170,6 +185,7 @@ class CapabilityRequirement(msgspec.Struct, frozen=True):
 CapabilityRequirement.CUDA = CapabilityRequirement(device=DeviceType.CUDA)
 CapabilityRequirement.HIP = CapabilityRequirement(device=DeviceType.HIP)
 CapabilityRequirement.NPU = CapabilityRequirement(device=DeviceType.NPU)
+CapabilityRequirement.HPU = CapabilityRequirement(device=DeviceType.HPU)
 
 
 def capabilities_satisfied(

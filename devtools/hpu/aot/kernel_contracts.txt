@@ -1,0 +1,1668 @@
+# Graph-compiler contracts for every custom DeepSeek-V4.1 kernel.
+#
+# Source: ~/src/1Cat-vLLM-Gaudi/csrc/deepseek_v4/host/<kernel>.cpp, one file per
+# kernel, each implementing GetGcDefinitions. The lines below are the checks
+# that function performs -- tensor counts, dtypes, extents, the required
+# nodeParamsSize and the scalar values it compares -- collected by
+# extract_kernel_contracts.py. They are requirements a declaration must satisfy.
+#
+# This is a transcription aid, not a specification: it collects the lines that
+# carry constraints rather than parsing C++. Where a line is a wrapped fragment
+# of a longer condition, read the two or three lines around it.
+#
+# Two rules that are not visible in any single line here, and that cost this
+# work a round each:
+#
+#   * Synapse tensor dimensions are REVERSED relative to torch. An op called
+#     with (1, 512) is declared 512x1. Every shape is the torch shape with its
+#     axes swapped.
+#   * nodeParamsSize must match EXACTLY. kv_norm_rope takes 2 * sizeof(float)
+#     -- epsilon and a hard-coded 1/512 the glue compares with != -- so four
+#     bytes fails as GLUE_FAILED with nothing logged.
+#
+
+## custom_deepseek_v41_attention_norm_bf16_gaudi2
+   if (!p || !out || !p->nodeParams.nodeParams || p->nodeParams.nodeParamsSize != sizeof(float)) return GLUE_FAILED;
+   if (p->inputTensorNr != 2) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (p->outputTensorNr != 1) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if (x.dataType != DATA_BF16 || w.dataType != DATA_BF16 || y.dataType != DATA_BF16)
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   const auto width = x.maxSizes[0], rows = x.maxSizes[1];
+   if (x.dims != 2 || w.dims != 1 || y.dims != 2 ||
+   rows < 1 || rows > 8192 || w.maxSizes[0] != width ||
+   y.maxSizes[0] != width || y.maxSizes[1] != rows)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (!(params[0] > 0) || !std::isnormal(params[0])) return GLUE_FAILED;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_batch_mla_metadata_gaudi2
+   if (!p || !out || !p->nodeParams.nodeParams) return GLUE_FAILED;
+   if (p->inputTensorNr != 6) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (p->outputTensorNr != 3) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   const auto batch = selected.maxSizes[1];
+   if (selected.dims != 2 || selected.maxSizes[0] != 512 || batch < 1 || batch > 64 ||
+   pages.dims != 2 || pages.maxSizes[0] < 1 || pages.maxSizes[1] != batch ||
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (g.dataType != DATA_I32 || (i >= 2 && (g.dims != 1 || g.maxSizes[0] != batch)))
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (g.dataType != DATA_I32 || (i < 2 ?
+   (g.dims != 2 || g.maxSizes[0] != width || g.maxSizes[1] != batch) :
+   (g.dims != 1 || g.maxSizes[0] != batch)))
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (capacity < size) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_candidate_gather_f32_gaudi2
+   if (!p || !out) return GLUE_FAILED;
+   if (p->inputTensorNr != 3) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (p->outputTensorNr != 2) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if (!p->nodeParams.nodeParams || p->nodeParams.nodeParamsSize != sizeof(int))
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if ((ratio != 1 && ratio != 2) || common.dims != 2 || common.dataType != DATA_F32 ||
+   !common.maxSizes[0] || common.maxSizes[0] > 32768 || common.maxSizes[0] % 8 ||
+   !common.maxSizes[1] || common.maxSizes[1] > 128 || blocks.dims != 2 || blocks.dataType != DATA_I32 ||
+   !blocks.maxSizes[0] || blocks.maxSizes[0] > 2048 || blocks.maxSizes[1] != common.maxSizes[1] ||
+   positions.dims != 1 || positions.dataType != DATA_I32 || positions.maxSizes[0] != common.maxSizes[1])
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (tensor.dims != 2 || tensor.dataType != (i ? DATA_I32 : DATA_F32) ||
+   tensor.maxSizes[0] != blocks.maxSizes[0] * 8 || tensor.maxSizes[1] != common.maxSizes[1])
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   out->indexSpaceGeometry[0] = (blocks.maxSizes[0] + 7) / 8;
+   out->indexSpaceGeometry[1] = common.maxSizes[1];
+   const int parameters[3] = {ratio, int(common.maxSizes[0]), int(blocks.maxSizes[0])};
+   if (capacity < size) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_compressor_batch_bf16_gaudi2, custom_deepseek_v41_compressor_batch_gather_f32_gaudi2
+   if (!in || !out) return GLUE_FAILED;
+   if (in->inputTensorNr != 6) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (in->outputTensorNr != 1) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   const auto batch = in->inputTensors[2].geometry.maxSizes[1];
+   const auto history = in->inputTensors[0].geometry.maxSizes[1];
+   if (!batch || batch > 64 || history < 8 || history % 8) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (g.dataType != DATA_F32 || g.dims != 2 || g.maxSizes[0] != 512 ||
+   g.maxSizes[1] != (i < 2 ? history : batch)) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (g.dataType != DATA_I32 || g.dims != 1 || g.maxSizes[0] != batch)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (y.dataType != (gather_ ? DATA_F32 : DATA_BF16) || y.dims != (gather_ ? 3 : 2) ||
+   y.maxSizes[0] != 512 || y.maxSizes[gather_ ? 2 : 1] != batch || (gather_ && y.maxSizes[1] != 4))
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_compressor_pair_bf16_gaudi2
+   value.geometry.maxSizes[0] == 512 &&
+   value.geometry.maxSizes[1] == rows;
+   if (in->inputTensorNr != 5) {
+   return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (in->outputTensorNr != 1) {
+   return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   in->inputTensors[4].geometry.dataType != DATA_I32 ||
+   in->inputTensors[4].geometry.dims != 1 ||
+   in->inputTensors[4].geometry.maxSizes[0] != 1)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_control_prefetch_f32_gaudi2, custom_deepseek_v41_control_batch4_f32_gaudi2, custom_deepseek_v41_control_gemv_f32_gaudi2
+   if (in->inputTensorNr != 2) {
+   return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (in->outputTensorNr != 1) {
+   return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if (g.dataType != DATA_F32) {
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (a.dims != 2 || a.maxSizes[0] != 20480 || a.maxSizes[1] < 1 || a.maxSizes[1] > 64 ||
+   w.dims != 2 || w.maxSizes[0] != 20480 || w.maxSizes[1] != 24)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (y.dims != 2 || y.maxSizes[0] != 24 || y.maxSizes[1] != a.maxSizes[1])
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   out->indexSpaceGeometry[1] = (a.maxSizes[1] + tile - 1) / tile;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_control_gemv_rrms_bf16_gaudi2
+   p->nodeParams.nodeParamsSize != 2 * sizeof(float))
+   return GLUE_FAILED;
+   if (p->inputTensorNr != 2) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (p->outputTensorNr != 1) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if (x.dataType != DATA_BF16 || w.dataType != DATA_F32 ||
+   y.dataType != DATA_F32)
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   const auto tokens = x.maxSizes[1];
+   if (x.dims != 2 || x.maxSizes[0] != 20480 || tokens < 1 ||
+   w.dims != 2 || w.maxSizes[0] != 20480 || w.maxSizes[1] != 24 ||
+   y.dims != 2 || y.maxSizes[0] != 25 || y.maxSizes[1] != tokens)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (!(scalar[0] > 0.0f) || !std::isfinite(scalar[0]) ||
+   scalar[1] != 1.0f / 20480.0f)
+   return GLUE_FAILED;
+   return GLUE_INSUFFICIENT_ELF_BUFFER;
+   if (!out->kernel.kernelElf) return GLUE_FAILED;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_rope_bf16_gaudi2, custom_deepseek_v41_c1_indices_i32_gaudi2
+   if (in->inputTensorNr != (rope_ ? 3u : 2u)) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (in->outputTensorNr != (rope_ ? 1u : 2u)) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if (value.dataType != DATA_BF16 || pos.dataType != DATA_I32 || table.dataType != DATA_F32 ||
+   result.dataType != DATA_BF16) return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (value.dims != 3 || value.maxSizes[2] != 1 || (value.maxSizes[0] != 128 && value.maxSizes[0] != 512) ||
+   value.maxSizes[1] == 0 || value.maxSizes[1] > 32 || pos.dims != 1 || pos.maxSizes[0] != 1 ||
+   table.dims != 2 || table.maxSizes[0] != 64 || table.maxSizes[1] != 512)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (result.dims != 3 || std::memcmp(value.maxSizes, result.maxSizes, 3 * sizeof(value.maxSizes[0])))
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   out->indexSpaceRank = 1; out->indexSpaceGeometry[0] = value.maxSizes[1];
+   out->inputTensorAccessPattern[0].mapping[0] = {0, 0, 0, static_cast<float>(value.maxSizes[0] - 1)};
+   if (pos.dataType != DATA_I32 || compressed.dataType != DATA_I32 || result.dataType != DATA_I32 ||
+   lengths.dataType != DATA_I32) return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (!in->nodeParams.nodeParams || in->nodeParams.nodeParamsSize != sizeof(int)) return GLUE_NODE_NOT_FOUND;
+   if (ratio < 0 || ratio > 2 || pos.dims != 1 || pos.maxSizes[0] != 1 || compressed.dims != 2 ||
+   compressed.maxSizes[0] != 512 || compressed.maxSizes[1] != 1) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (result.dims != 2 || result.maxSizes[0] != (ratio ? 640u : 128u) || result.maxSizes[1] != 1 ||
+   lengths.dims != 1 || lengths.maxSizes[0] != 1) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   out->indexSpaceRank = 1; out->indexSpaceGeometry[0] = result.maxSizes[0] / 64;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_swa_decoded_write_bf16_gaudi2, custom_deepseek_v41_fp4_decoded_write_bf16_gaudi2, custom_deepseek_v41_swa_paged_decoded_write_bf16_gaudi2, custom_deepseek_v41_fp4_paged_decoded_write_bf16_gaudi2, custom_deepseek_v41_decoded_attn_block_bf16_gaudi2, custom_deepseek_v41_decoded_attn_bf16_gaudi2
+   if (in->inputTensorNr != inputs) { in->inputTensorNr = inputs; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+   if (in->outputTensorNr != outputs) { in->outputTensorNr = outputs; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+   if (params && (!in->nodeParams.nodeParams || in->nodeParams.nodeParamsSize != params * sizeof(int32_t)))
+   return GLUE_NODE_NOT_FOUND;
+   for (unsigned i = 0; i < params; ++i) out->kernel.scalarParams[i] = scalar[i];
+   return g.dataType == dtype && g.dims == dims && g.maxSizes[0] == width &&
+   (dims < 2 || g.maxSizes[1] > 0);
+   return g.dataType == dtype && g.dims == dims && g.maxSizes[0] == width;
+   in->inputTensors[0].geometry.maxSizes[1] != 512 ||
+   in->inputTensors[1].geometry.maxSizes[1] != 1 || scalar[0] < 0 ||
+   scalar[0] % 512 || uint64_t(scalar[0]) + 512 > in->inputTensors[3].geometry.maxSizes[1])
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (!result(0, DATA_I32, 1, 16)) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   in->inputTensors[0].geometry.maxSizes[1] != in->inputTensors[1].geometry.maxSizes[1] ||
+   in->inputTensors[0].geometry.maxSizes[1] != in->inputTensors[5].geometry.maxSizes[1] ||
+   in->inputTensors[2].geometry.maxSizes[1] != 1 || in->inputTensors[3].geometry.maxSizes[1] != 1)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (!result(0, DATA_I32, 1, 36)) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   in->inputTensors[0].geometry.maxSizes[1] < 256 ||
+   in->inputTensors[1].geometry.maxSizes[1] != 1 || scalar[0] < 0 ||
+   scalar[0] % 512 || uint64_t(scalar[0]) + 512 > in->inputTensors[4].geometry.maxSizes[1])
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (!result(0, DATA_I32, 1, 16)) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   in->inputTensors[0].geometry.maxSizes[1] != in->inputTensors[1].geometry.maxSizes[1] ||
+   in->inputTensors[2].geometry.maxSizes[1] != 1 || in->inputTensors[3].geometry.maxSizes[1] != 1 ||
+   in->inputTensors[6].geometry.maxSizes[1] < 512 ||
+   in->inputTensors[6].geometry.maxSizes[1] > 2560)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (!result(0, DATA_I32, 1, 36)) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   !shape(2, DATA_BF16, 2, 512) || q.maxSizes[1] > 64 || q.maxSizes[2] == 0 ||
+   !shape(4, DATA_F32, 1, q.maxSizes[1]) || !shape(5, DATA_F32, 1, 1) ||
+   !shape(6, DATA_I32, 1, q.maxSizes[2]) ||
+   in->inputTensors[3].geometry.dataType != DATA_I32 || in->inputTensors[3].geometry.dims != 2 ||
+   in->inputTensors[3].geometry.maxSizes[0] == 0 ||
+   in->inputTensors[3].geometry.maxSizes[1] != q.maxSizes[2] ||
+   scalar[0] < 0 || scalar[0] % 512 || scalar[1] < 0 ||
+   uint64_t(scalar[0]) + 512 > in->inputTensors[1].geometry.maxSizes[1] ||
+   uint64_t(scalar[1]) > in->inputTensors[2].geometry.maxSizes[1])
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (in->inputTensors[i].geometry.dataType != DATA_I32 ||
+   in->inputTensors[i].geometry.dims != 1 || in->inputTensors[i].geometry.maxSizes[0] == 0)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (!result(0, DATA_BF16, 3, 512) || in->outputTensors[0].geometry.maxSizes[1] != q.maxSizes[1] ||
+   in->outputTensors[0].geometry.maxSizes[2] != q.maxSizes[2]) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   out->indexSpaceGeometry[0] = 1; out->indexSpaceGeometry[1] = q.maxSizes[1];
+   out->indexSpaceGeometry[2] = q.maxSizes[2];
+   if (!result(i, DATA_F32, 2, q.maxSizes[1]) ||
+   in->outputTensors[i].geometry.maxSizes[1] != q.maxSizes[2]) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_dense_quant_gaudi2, custom_deepseek_v41_dense_scale_gaudi2
+   if (!p || !out) return GLUE_FAILED;
+   if (p->inputTensorNr != (quant_ ? 1u : 3u)) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (p->outputTensorNr != (quant_ ? 2u : 1u)) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   const auto width = a.maxSizes[0], rows = a.maxSizes[1];
+   if (rows < 1 || rows > 8192 || a.dims != 2 || b.dims != 2 ||
+   b.maxSizes[0] != width || b.maxSizes[1] != rows) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (a.dataType != DATA_BF16 || b.dataType != DATA_F8_143 || s.dataType != DATA_F32)
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if ((width != 1280 && width != 4096 && width != 5120 && width != 6144) || s.dims != 2 ||
+   s.maxSizes[0] != 1 ||
+   s.maxSizes[1] != rows)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (a.dataType != DATA_F32 || sw.dataType != DATA_F32 || sx.dataType != DATA_F32 || b.dataType != DATA_BF16)
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if ((width != 1792 && width != 5120 && width != 16384 && width != 25600) || sw.dims != 2 ||
+   sw.maxSizes[0] != width || sw.maxSizes[1] != 1 || sx.dims != 2 || sx.maxSizes[0] != 1 ||
+   sx.maxSizes[1] != rows) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_dense_pair_scale_gaudi2
+   if (!p || !out) return GLUE_FAILED;
+   if (p->inputTensorNr != 3) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (p->outputTensorNr != 1) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   const auto width = product.maxSizes[0];
+   const auto rows = product.maxSizes[1];
+   const auto batches = product.maxSizes[2];
+   if (product.dataType != DATA_F32 || weight.dataType != DATA_F32 ||
+   activation.dataType != DATA_F32 || output.dataType != DATA_BF16)
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (product.dims != 3 || output.dims != 3 || width != 25600 ||
+   output.maxSizes[0] != width || output.maxSizes[1] != rows ||
+   output.maxSizes[2] != batches || weight.dims != 3 ||
+   weight.maxSizes[0] != width || weight.maxSizes[1] != 1 ||
+   weight.maxSizes[2] != batches || activation.dims != 3 ||
+   activation.maxSizes[0] != 1 || activation.maxSizes[1] != rows ||
+   activation.maxSizes[2] != batches)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   return GLUE_INSUFFICIENT_ELF_BUFFER;
+   if (!out->kernel.kernelElf) return GLUE_FAILED;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_dynamic_quant_bf16_gaudi2
+   if (!params || !instance) return GLUE_FAILED;
+   if (params->inputTensorNr != 1) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (params->outputTensorNr != 2) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   !instance->outputTensorAccessPattern) return GLUE_FAILED;
+   if (input.dataType != DATA_BF16 ||
+   output.dataType != DATA_F8_143 || scale.dataType != DATA_F32)
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   const auto width = output.maxSizes[0];
+   const auto rows = input.maxSizes[1];
+   if (input.dims != 2 || output.dims != 2 || scale.dims != 2 || rows < 1 || rows > 49152 ||
+   input.maxSizes[0] != width || output.maxSizes[1] != rows ||
+   scale.maxSizes[0] != 1 || scale.maxSizes[1] != rows)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (capacity < size) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   if (!instance->kernel.kernelElf) return GLUE_FAILED;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_engram_hash_gather_bf16_gaudi2
+   tensor.geometry.maxSizes[0] == dim0 &&
+   tensor.geometry.maxSizes[1] == dim1;
+   tensor.geometry.maxSizes[0] = dim0;
+   tensor.geometry.maxSizes[1] = dim1;
+   if (inDefs->inputTensorNr != kInputCount) {
+   if (inDefs->outputTensorNr != kOutputCount) {
+   tokenMap.geometry.dims != 2 || tokenMap.geometry.maxSizes[0] == 0 ||
+   tokenMap.geometry.maxSizes[0] >
+   tokenMap.geometry.maxSizes[1] != 1 ||
+   weights.geometry.dims != 2 ||
+   weights.geometry.maxSizes[0] != kWeightWidth ||
+   weights.geometry.maxSizes[1] == 0 ||
+   weights.geometry.maxSizes[1] >
+   weights.geometry.maxSizes[1])) {
+   static_cast<int>(tokenMap.geometry.maxSizes[0] - 1));
+   const int lastRow = static_cast<int>(weights.geometry.maxSizes[1] - 1);
+
+## custom_deepseek_v41_expert_n256_fp8_gaudi2, custom_deepseek_v41_expert_n256_slots_fp8_gaudi2, custom_deepseek_v41_expert_n256_horizontal_fp8_gaudi2, custom_deepseek_v41_expert_n256_reuse_fp8_gaudi2, custom_deepseek_v41_expert_n256_bf16_gaudi2, custom_deepseek_v41_expert_n256_dead_bf16_gaudi2, custom_deepseek_v41_expert_n256_dead_normal_bf16_gaudi2, custom_deepseek_v41_expert_n256_normal_bf16_gaudi2, custom_deepseek_v41_expert_n256_scale_gaudi2, custom_deepseek_v41_expert_n256_silu_quant_gaudi2, custom_deepseek_v41_expert_n256_scale_reduce_gaudi2
+   if (in->inputTensorNr != 5) { in->inputTensorNr = 5; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+   if (in->outputTensorNr != 2) { in->outputTensorNr = 2; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+   if (in->inputTensors[i].geometry.dataType != types[i]) {
+   in->inputTensors[i].geometry.dataType = types[i]; return GLUE_INCOMPATIBLE_DATA_TYPE;
+   const uint64_t width = p.maxSizes[0] / 2, rows = p.maxSizes[2];
+   if (p.dims != 3 || p.maxSizes[1] != 1 || !width || width % 128 || width > 2560 ||
+   !rows || rows > 384 || ids.dims != 2 || ids.maxSizes[0] != rows || ids.maxSizes[1] != 1 ||
+   sx.dims != 2 || sx.maxSizes[0] != 1 || (sx.maxSizes[1] != 1 && sx.maxSizes[1] != rows) ||
+   sw.dims != 3 || sw.maxSizes[0] != 256 || sw.maxSizes[1] * 256 != width * 2 ||
+   !sw.maxSizes[2] || sw.maxSizes[2] > 384 || router.dims != 2 ||
+   router.maxSizes[0] != rows || router.maxSizes[1] != 1)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (result.dataType != type) { result.dataType = type; return GLUE_INCOMPATIBLE_DATA_TYPE; }
+   if (result.dims != 3 || result.maxSizes[0] != n || result.maxSizes[1] != 1 || result.maxSizes[2] != rows) {
+   result.dims = 3; result.maxSizes[0] = n; result.maxSizes[1] = 1; result.maxSizes[2] = rows;
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+   if (in->outputTensorNr != 1) { in->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+   if (in->inputTensors[i].geometry.dataType != types[i]) {
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (result.dataType != DATA_BF16) {
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (product.dims != 3 || !product.maxSizes[0] || product.maxSizes[0] % 128 ||
+   product.maxSizes[1] != 1 || !product.maxSizes[2] || product.maxSizes[2] > 384 ||
+   product.maxSizes[2] % 6 ||
+   ids.dims != 2 || ids.maxSizes[0] != product.maxSizes[2] || ids.maxSizes[1] != 1 ||
+   sx.dims != 2 || sx.maxSizes[0] != 1 || sx.maxSizes[1] != product.maxSizes[2] ||
+   channel.dims != 3 || channel.maxSizes[0] != 256 ||
+   channel.maxSizes[1] * 256 != product.maxSizes[0] ||
+   !channel.maxSizes[2] || channel.maxSizes[2] > 384)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   const uint64_t n = product.maxSizes[0], batch = product.maxSizes[2] / 6;
+   if (result.dims != 3 || result.maxSizes[0] != n || result.maxSizes[1] != 1 ||
+   result.maxSizes[2] != batch) {
+   result.maxSizes[0] = n;
+   result.maxSizes[1] = 1;
+   result.maxSizes[2] = batch;
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+   if (in->inputTensorNr != 1) { in->inputTensorNr = 1; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+   if (in->outputTensorNr != 1) { in->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+   if (rows.dataType != DATA_BF16) {
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (result.dataType != DATA_BF16) {
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (rows.dims != 3 || !rows.maxSizes[0] || rows.maxSizes[0] % 128 || rows.maxSizes[1] != 1 ||
+   !rows.maxSizes[2] || rows.maxSizes[2] > 384 || rows.maxSizes[2] % 6)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   const uint64_t n = rows.maxSizes[0], batch = rows.maxSizes[2] / 6;
+   if (result.dims != 3 || result.maxSizes[0] != n || result.maxSizes[1] != 1 || result.maxSizes[2] != batch) {
+   result.dims = 3; result.maxSizes[0] = n; result.maxSizes[1] = 1; result.maxSizes[2] = batch;
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+   if (in->inputTensorNr != 4) { in->inputTensorNr = 4; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+   if (in->outputTensorNr != 1) { in->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+   if (in->inputTensors[i].geometry.dataType != expected) {
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (result.dataType != outputType) {
+   result.dataType = outputType; return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (ids.dims != 2 || ids.maxSizes[1] != 1 || !ids.maxSizes[0] || ids.maxSizes[0] > 3072 ||
+   q.dims != 3 || !q.maxSizes[0] || q.maxSizes[0] % 8192 || q.maxSizes[0] > 327680 ||
+   !q.maxSizes[1] || q.maxSizes[1] > 20 || !q.maxSizes[2] || q.maxSizes[2] > 384 ||
+   s.dims != 3 || s.maxSizes[0] * 8 != q.maxSizes[0] || s.maxSizes[1] != q.maxSizes[1] ||
+   s.maxSizes[2] != q.maxSizes[2] || lut.dims != 1 || lut.maxSizes[0] != 128)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   n = q.maxSizes[1] * 256; k = q.maxSizes[0] / 64; slots = ids.maxSizes[0];
+   if (horizontal && (slots % 2 || slots > 384)) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (mode_ == FP8Reuse && slots > 16) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   out->indexSpaceGeometry[0] = q.maxSizes[1] * (horizontal ? 2 : 1);
+   0, horizontal ? q.maxSizes[1] - 1 : 0);
+   out->inputTensorAccessPattern[i].mapping[2].end_b = q.maxSizes[2] - 1;
+   map(out->inputTensorAccessPattern[i], 2, 1, 0, 0, q.maxSizes[2] - 1);
+   if (p.dims != 3 || !p.maxSizes[0] || p.maxSizes[0] % 256 || p.maxSizes[1] != 1 ||
+   ids.dims != 2 || ids.maxSizes[1] != 1 || ids.maxSizes[0] != p.maxSizes[2] ||
+   sx.dims != 2 || sx.maxSizes[0] != 1 || (sx.maxSizes[1] != 1 && sx.maxSizes[1] != p.maxSizes[2]) ||
+   sw.dims != 3 || sw.maxSizes[0] != 256 || sw.maxSizes[1] * 256 != p.maxSizes[0] ||
+   !sw.maxSizes[2] || sw.maxSizes[2] > 384)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   n = p.maxSizes[0]; k = 1; slots = p.maxSizes[2];
+   if (slots != 6 || sx.maxSizes[1] != slots)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (result.dims != 3 || result.maxSizes[0] != n || result.maxSizes[1] != k || result.maxSizes[2] != slots) {
+   result.dims = 3; result.maxSizes[0] = n; result.maxSizes[1] = k; result.maxSizes[2] = slots;
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_ffn_norm_quant_gaudi2
+   p->nodeParams.nodeParamsSize != 2 * sizeof(float))
+   return GLUE_FAILED;
+   if (p->inputTensorNr != 2) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (p->outputTensorNr != 3) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if (x.dataType != DATA_BF16 || w.dataType != DATA_BF16 ||
+   y.dataType != DATA_BF16 || q.dataType != DATA_F8_143 ||
+   s.dataType != DATA_F32)
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   const auto width = x.maxSizes[0], rows = x.maxSizes[1];
+   if (x.dims != 2 || width != 5120 || rows < 1 || rows > 8192 ||
+   w.dims != 1 || w.maxSizes[0] != width ||
+   y.dims != 2 || y.maxSizes[0] != width || y.maxSizes[1] != rows ||
+   q.dims != 2 || q.maxSizes[0] != width || q.maxSizes[1] != rows ||
+   s.dims != 2 || s.maxSizes[0] != 1 || s.maxSizes[1] != rows)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (!(scalar[0] > 0) || !std::isnormal(scalar[0]) ||
+   scalar[1] != 1.0f / float(width))
+   return GLUE_FAILED;
+   return GLUE_INSUFFICIENT_ELF_BUFFER;
+   if (!out->kernel.kernelElf) return GLUE_FAILED;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_final_collapse_norm_bf16_gaudi2
+   p->nodeParams.nodeParamsSize != sizeof(float))
+   return GLUE_FAILED;
+   if (p->inputTensorNr != 3) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (p->outputTensorNr != 1) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if (residual.dataType != DATA_BF16 || pre_mix.dataType != DATA_F32 ||
+   weight.dataType != DATA_BF16 || output.dataType != DATA_BF16)
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   const auto tokens = residual.maxSizes[2];
+   if (residual.dims != 3 || residual.maxSizes[0] != 5120 ||
+   residual.maxSizes[1] != 4 || tokens < 1 || tokens > 2 ||
+   pre_mix.dims != 2 || pre_mix.maxSizes[0] != 4 ||
+   pre_mix.maxSizes[1] != tokens || weight.dims != 1 ||
+   weight.maxSizes[0] != 5120 || output.dims != 2 ||
+   output.maxSizes[0] != 5120 || output.maxSizes[1] != tokens)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (!(params[0] > 0) || !std::isnormal(params[0])) return GLUE_FAILED;
+   return GLUE_INSUFFICIENT_ELF_BUFFER;
+   if (!out->kernel.kernelElf) return GLUE_FAILED;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_fp4_pack_g16_bf16_gaudi2, custom_deepseek_v41_fp4_pack_g32_bf16_gaudi2, custom_deepseek_v41_fp4_cache_write_bf16_gaudi2
+   if (in->inputTensorNr != inputs) { in->inputTensorNr = inputs; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+   if (in->outputTensorNr != 1) { in->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+   const auto rows = in->inputTensors[0].geometry.maxSizes[1];
+   if (geometry.dataType != types[i]) return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (i < 2) valid &= geometry.maxSizes[0] == (i == 0 ? 288u : 68u) &&
+   rows > 0 && rows <= 1024 && geometry.maxSizes[1] == rows;
+   else if (i < 4) valid &= geometry.maxSizes[0] == (i == 2 ? 512u : 128u) && geometry.maxSizes[1] == 1;
+   else valid &= geometry.maxSizes[0] == 1;
+   if (!valid) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (result.dataType != DATA_I32) return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (result.dims != 1 || result.maxSizes[0] != 36) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   const auto width = value.maxSizes[0], rows = value.maxSizes[1];
+   if (value.dataType != DATA_BF16 || result.dataType != DATA_U8) return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (value.dims != 2 || width == 0 || width > 16384 || width % mode_ || rows == 0 || rows > 8192)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (result.dims != 2 || result.maxSizes[0] != width / 2 + width / mode_ || result.maxSizes[1] != rows)
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_attn_scores_f32_gaudi2, custom_deepseek_v41_attn_recurrence_f32_gaudi2, custom_deepseek_v41_attn_values_f32_gaudi2
+   if (t.geometry.dims != sizes.size()) return false;
+   for (auto size : sizes) if (t.geometry.maxSizes[dim++] != size) return false;
+   if (in->inputTensorNr != inputs) { in->inputTensorNr = inputs; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+   if (in->outputTensorNr != outputs) { in->outputTensorNr = outputs; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+   if (t.geometry.dataType != expected) { t.geometry.dataType = expected; return GLUE_INCOMPATIBLE_DATA_TYPE; }
+   const uint64_t width = ids.geometry.maxSizes[0], tokens = ids.geometry.maxSizes[1];
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (!shape(in->inputTensors[li], {tokens})) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   const uint64_t rows = in->inputTensors[1].geometry.maxSizes[1];
+   !shape(in->inputTensors[3], {1})) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (!shape(in->outputTensors[0], {32, width, tokens})) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   !shape(in->outputTensors[1], {32, tokens})) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (!in->nodeParams.nodeParams || in->nodeParams.nodeParamsSize != sizeof(int32_t))
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (rows <= 0 || rows > 4096) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   const uint64_t rows = in->inputTensors[0].geometry.maxSizes[1];
+   !shape(in->inputTensors[4], {32, tokens})) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (!shape(in->outputTensors[0], {32, 512, tokens})) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_index_scores_gaudi2, custom_deepseek_v41_index_threshold_gaudi2, custom_deepseek_v41_index_emit_gaudi2, custom_deepseek_v41_index_scores_decoded_gaudi2
+   if (!p || !out || mode_>3) return GLUE_FAILED;
+   if(p->inputTensorNr!=(score_mode?6u:mode_==1?2u:4u)) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if(p->outputTensorNr!=(score_mode?2u:1u)) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if(!p->nodeParams.nodeParams || p->nodeParams.nodeParamsSize!=3*sizeof(int)) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   return t.dims==dim && t.maxSizes[0]==width && t.dataType==type;
+   const uint64_t batch=position.maxSizes[0];
+   if(position.dims!=1||position.dataType!=DATA_I32||!batch||batch>64)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   return t.dataType==type&&t.maxSizes[0]==width&&
+   (vector ? t.dims==1&&batch==1 : t.dims==2&&t.maxSizes[1]==batch);
+   if(!match(q,3,128,DATA_BF16)||q.maxSizes[1]!=32||q.maxSizes[2]!=batch ||
+   !rows(pages,pages.maxSizes[0],DATA_I32,vector) ||
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if(!rows(score,score.maxSizes[0],DATA_F32,vector)||score.maxSizes[0]%64 ||
+   !rows(p->outputTensors[1].geometry,(score.maxSizes[0]/8+63)/64*64,DATA_F32,vector))
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if(!rows(score,score.maxSizes[0],DATA_F32,vector)||score.maxSizes[0]%64)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if(!rows(p->outputTensors[0].geometry,50,DATA_I32,vector))return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if(capacity<out->kernel.elfSize)return GLUE_INSUFFICIENT_ELF_BUFFER;
+   std::memcpy(out->kernel.kernelElf,starts[mode_],out->kernel.elfSize);return GLUE_SUCCESS;
+
+## custom_deepseek_v41_index_keys_gaudi2, custom_deepseek_v41_index_keys_tiled_gaudi2
+   if(!p||!out)return GLUE_FAILED;
+   if(p->inputTensorNr!=3)return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if(p->outputTensorNr!=1)return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if(!p->nodeParams.nodeParams||p->nodeParams.nodeParamsSize!=sizeof(int))return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if((params[0]!=1&&params[0]!=2)||cache.dims!=2||cache.maxSizes[0]!=68||cache.dataType!=DATA_U8||
+   (pages.dims!=1&&pages.dims!=2)||pages.dataType!=DATA_I32||rows.dims!=2||rows.dataType!=DATA_I32||
+   (pages.dims==2&&pages.maxSizes[1]!=rows.maxSizes[1])||
+   rows.maxSizes[0]<1||rows.maxSizes[0]>2048||rows.maxSizes[1]<1||rows.maxSizes[1]>128)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if(output.dims!=3||output.dataType!=DATA_BF16||output.maxSizes[0]!=128||
+   output.maxSizes[1]!=rows.maxSizes[0]||output.maxSizes[2]!=rows.maxSizes[1])return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   out->indexSpaceRank=rows.maxSizes[1]==1?1:2;
+   out->indexSpaceGeometry[0]=rows.maxSizes[0];
+   if(rows.maxSizes[1]>1)out->indexSpaceGeometry[1]=rows.maxSizes[1];
+   const bool batched=rows.maxSizes[1]>1;
+   if(capacity<size)return GLUE_INSUFFICIENT_ELF_BUFFER;
+   std::memcpy(out->kernel.kernelElf,&_binary___deepseek_v41_index_keys_gaudi2_o_start,size);return GLUE_SUCCESS;
+
+## custom_deepseek_v41_index_reduce_bf16_gaudi2
+   if (!p || !out) return GLUE_FAILED;
+   if (p->inputTensorNr != 3) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (p->outputTensorNr != 1) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if (!p->nodeParams.nodeParams || p->nodeParams.nodeParamsSize != sizeof(int))
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if ((ratio != 1 && ratio != 2) || raw.dims != 3 || raw.dataType != DATA_BF16 ||
+   raw.maxSizes[1] != 32 || raw.maxSizes[0] < 512 || raw.maxSizes[0] > 16384 ||
+   raw.maxSizes[0] % 64 || weights.dims != 2 || weights.dataType != DATA_BF16 ||
+   weights.maxSizes[0] != 32 || weights.maxSizes[1] != raw.maxSizes[2] ||
+   positions.dims != 1 || positions.dataType != DATA_I32 ||
+   positions.maxSizes[0] != raw.maxSizes[2] || !raw.maxSizes[2] || raw.maxSizes[2] > 64)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (output.dims != 2 || output.dataType != DATA_F32 ||
+   output.maxSizes[0] != raw.maxSizes[0] || output.maxSizes[1] != raw.maxSizes[2])
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   const uint64_t batch = raw.maxSizes[2];
+   out->indexSpaceGeometry[0] = raw.maxSizes[0] / 64;
+   if (capacity < size) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_index_reduce_gaudi2
+   if(!p||!out)return GLUE_FAILED;
+   if(p->inputTensorNr!=2)return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if(p->outputTensorNr!=1)return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if(dots.dims!=3||dots.dataType!=DATA_BF16||dots.maxSizes[0]<128||dots.maxSizes[0]>2048||
+   dots.maxSizes[0]%128||dots.maxSizes[1]!=32||dots.maxSizes[2]<1||dots.maxSizes[2]>64||
+   weights.dims!=2||weights.dataType!=DATA_BF16||weights.maxSizes[0]!=32||weights.maxSizes[1]!=dots.maxSizes[2])
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if(scores.dims!=2||scores.dataType!=DATA_F32||scores.maxSizes[0]!=dots.maxSizes[0]||
+   scores.maxSizes[1]!=dots.maxSizes[2])return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   out->indexSpaceRank=2;out->indexSpaceGeometry[0]=dots.maxSizes[0]/128;
+   out->indexSpaceGeometry[1]=dots.maxSizes[2];
+   if(capacity<size)return GLUE_INSUFFICIENT_ELF_BUFFER;
+   std::memcpy(out->kernel.kernelElf,&_binary___deepseek_v41_index_reduce_gaudi2_o_start,size);return GLUE_SUCCESS;
+
+## custom_deepseek_v41_kv_norm_rope_bf16_gaudi2
+   p->nodeParams.nodeParamsSize != 2 * sizeof(float))
+   return GLUE_FAILED;
+   if (p->inputTensorNr != 4) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (p->outputTensorNr != 1) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   const auto rows = x.maxSizes[1];
+   if (x.dataType != DATA_BF16 || w.dataType != DATA_BF16 ||
+   pos.dataType != DATA_I32 || phase.dataType != DATA_F32 ||
+   y.dataType != DATA_BF16)
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (x.dims != 2 || x.maxSizes[0] != 512 || rows < 1 || rows > 512 ||
+   w.dims != 1 || w.maxSizes[0] != 512 ||
+   pos.dims != 1 || pos.maxSizes[0] != rows ||
+   phase.dims != 2 || phase.maxSizes[0] != 64 ||
+   phase.maxSizes[1] < 1 || phase.maxSizes[1] > 1048576 ||
+   y.dims != 2 || y.maxSizes[0] != 512 || y.maxSizes[1] != rows)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (!(scalar[0] > 0) || !std::isnormal(scalar[0]) ||
+   scalar[1] != 1.0f / 512.0f)
+   return GLUE_FAILED;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_swa_pack_bf16_gaudi2, custom_deepseek_v41_fp4_pack_g16_bf16_gaudi2, custom_deepseek_v41_fp4_pack_g32_bf16_gaudi2, custom_deepseek_v41_fp4_roundtrip_g32_bf16_gaudi2
+   if (in->inputTensorNr != 1) { in->inputTensorNr = 1; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+   if (in->outputTensorNr != 1) { in->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+   const uint64_t width = value.maxSizes[0], rows = value.maxSizes[1];
+   if (value.dataType != DATA_BF16 || result.dataType != (roundtrip ? DATA_BF16 : DATA_U8))
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (value.dims != 2 || width == 0 || width % group || width > 16384 || rows == 0 || rows > 8192)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (result.dims != 2 || result.maxSizes[0] != result_width || result.maxSizes[1] != rows)
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_mhc_gates_f32_gaudi2
+   if (tensor.geometry.dataType != DATA_F32 || tensor.geometry.dims != dims) return false;
+   if (size && tensor.geometry.maxSizes[dim] != size) return false;
+   if (in->inputTensorNr != 4) {
+   return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (in->outputTensorNr != 1) {
+   return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   const unsigned tokens = in->inputTensors[0].geometry.maxSizes[1];
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (in->inputTensors[i].geometry.dataType != DATA_F32) return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (in->outputTensors[0].geometry.dataType != DATA_F32) return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_mla_gather_gaudi2, custom_deepseek_v41_mla_selected_prefix_gather_gaudi2, custom_deepseek_v41_mla_softmax_gaudi2, custom_deepseek_v41_mla_shared_kv_gaudi2, custom_deepseek_v41_mla_exp_bf16_gaudi2, custom_deepseek_v41_mla_normalize_bf16_gaudi2
+   if (in->inputTensorNr != inputs) { in->inputTensorNr = inputs; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+   if (in->outputTensorNr != outputs) { in->outputTensorNr = outputs; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+   return t.geometry.dataType == type && t.geometry.dims == dims && t.geometry.maxSizes[0] == width;
+   if (!in->nodeParams.nodeParams || in->nodeParams.nodeParamsSize != 3 * sizeof(int32_t))
+   return GLUE_NODE_NOT_FOUND;
+   : in->inputTensors[2].geometry.maxSizes[0];
+   in->inputTensors[2].geometry.maxSizes[1] != 1 ||
+   uint64_t(p[0]) + 512 > in->inputTensors[0].geometry.maxSizes[1] ||
+   uint64_t(p[1]) > in->inputTensors[1].geometry.maxSizes[1]) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (in->inputTensors[i].geometry.dataType != DATA_I32 || in->inputTensors[i].geometry.dims != 1 ||
+   !in->inputTensors[i].geometry.maxSizes[0]) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   in->outputTensors[0].geometry.maxSizes[1] != width ||
+   in->outputTensors[1].geometry.maxSizes[1] != width))) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   const auto width = g.maxSizes[0], heads = g.maxSizes[1];
+   !matches(in->inputTensors[3], DATA_F32, 1, 1)) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   in->outputTensors[0].geometry.maxSizes[1] != heads) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   in->outputTensors[1].geometry.maxSizes[1] != heads)) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+   if (in->inputTensorNr != 2 || in->outputTensorNr != 1) return GLUE_FAILED;
+   const auto heads = x.maxSizes[1];
+   if (x.dims != 2 || x.dataType != DATA_F32 || x.maxSizes[0] != 512 || !heads || heads > 64 ||
+   inverse.dims != 2 || inverse.dataType != DATA_F32 || inverse.maxSizes[0] != 1 || inverse.maxSizes[1] != heads ||
+   y.dims != 2 || y.dataType != DATA_BF16 || y.maxSizes[0] != 512 || y.maxSizes[1] != heads)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_mxfp4_column_dequant_normal_bf16_gaudi2, custom_deepseek_v41_mxfp4_column_dequant_bf16_gaudi2
+   if (in->inputTensorNr != 4) { in->inputTensorNr = 4; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+   if (in->outputTensorNr != 1) { in->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+   if (in->inputTensors[i].geometry.dataType != types[i]) return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (in->outputTensors[0].geometry.dataType != DATA_BF16) return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (ids.dims != 2 || ids.maxSizes[1] != 1 || !ids.maxSizes[0] || ids.maxSizes[0] > 36 ||
+   q.dims != 3 || q.maxSizes[0] != 163840 || q.maxSizes[1] != 18 || !q.maxSizes[2] || q.maxSizes[2] > 384 ||
+   s.dims != 3 || s.maxSizes[0] * 8 != q.maxSizes[0] || s.maxSizes[1] != 18 || s.maxSizes[2] != q.maxSizes[2] ||
+   lut.dims != 1 || lut.maxSizes[0] != 128) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   const uint64_t columns = ((ids.maxSizes[0] * 2304 + 1023) / 1024) * 1024;
+   if (y.dims != 2 || y.maxSizes[0] != columns || y.maxSizes[1] != 5120)
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   map(p, 2, 0, 0, 0, q.maxSizes[2] - 1);
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_mxfp4_indexed_
+   return tensor.geometry.dims == 2 && tensor.geometry.maxSizes[0] == d0 &&
+   tensor.geometry.maxSizes[1] == d1;
+   return tensor.geometry.dims == 3 && tensor.geometry.maxSizes[0] == d0 &&
+   tensor.geometry.maxSizes[1] == d1 && tensor.geometry.maxSizes[2] == d2;
+   tensor.geometry.maxSizes[0] = d0;
+   tensor.geometry.maxSizes[1] = d1;
+   tensor.geometry.maxSizes[2] = d2;
+   if (in->inputTensorNr != kInputs) {
+   return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (in->outputTensorNr != 1) {
+   return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (ids.dims != 2 || ids.maxSizes[0] != kTopK || ids.maxSizes[1] == 0 ||
+   ids.maxSizes[1] > 6 || lookup.geometry.dims != 1 ||
+   lookup.geometry.maxSizes[0] != 128 || q16.geometry.dims != 3 ||
+   s16.geometry.dims != 3 || q16.geometry.maxSizes[0] == 0 ||
+   q16.geometry.maxSizes[1] == 0 || q16.geometry.maxSizes[2] != kExperts ||
+   s16.geometry.maxSizes[0] * 8 != q16.geometry.maxSizes[0] ||
+   s16.geometry.maxSizes[1] != q16.geometry.maxSizes[1] ||
+   s16.geometry.maxSizes[2] != kExperts)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   const uint64_t tokens = ids.maxSizes[1];
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (in->outputTensors[0].geometry.dims != 3 ||
+   in->outputTensors[0].geometry.maxSizes[0] != outputWidth ||
+   in->outputTensors[0].geometry.maxSizes[1] != kTopK ||
+   in->outputTensors[0].geometry.maxSizes[2] != tokens) {
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   map(out->inputTensorAccessPattern[3], 0, 0, 0, 0, s16.geometry.maxSizes[0] - 1);
+   if (in->outputTensors[0].geometry.dims != 3 ||
+   in->outputTensors[0].geometry.maxSizes[0] != outputWidth ||
+   in->outputTensors[0].geometry.maxSizes[1] != kTopK ||
+   in->outputTensors[0].geometry.maxSizes[2] != tokens) {
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   map(out->inputTensorAccessPattern[3], 0, 0, 0, 0, s16.geometry.maxSizes[0] - 1);
+
+## custom_deepseek_v41_mxfp4_prepared_dequant_fp8_gaudi2
+   if (in->inputTensorNr != 5) {
+   return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (in->outputTensorNr != 2) {
+   return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if (in->inputTensors[index].geometry.dataType != input_types[index]) {
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (in->outputTensors[0].geometry.dataType != DATA_F8_143) {
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (in->outputTensors[1].geometry.dataType != DATA_F32) {
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (ids.dims != 2 || ids.maxSizes[0] != 6 || ids.maxSizes[1] != 1 ||
+   q16.dims != 3 || s16.dims != 3 || channel.dims != 3 ||
+   q16.maxSizes[0] == 0 || q16.maxSizes[0] % 4096 ||
+   q16.maxSizes[1] == 0 || q16.maxSizes[1] > 40 ||
+   q16.maxSizes[2] == 0 || q16.maxSizes[2] > 384 ||
+   q16.maxSizes[0] != s16.maxSizes[0] * 8 ||
+   q16.maxSizes[1] != s16.maxSizes[1] ||
+   q16.maxSizes[2] != s16.maxSizes[2] ||
+   channel.maxSizes[0] != 128 ||
+   channel.maxSizes[1] != q16.maxSizes[1] ||
+   channel.maxSizes[2] != q16.maxSizes[2] ||
+   lookup.dims != 1 || lookup.maxSizes[0] != 128) {
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   const uint64_t n = q16.maxSizes[1] * 128;
+   const uint64_t k = q16.maxSizes[0] / 32;
+   if (weights.dims != 3 || weights.maxSizes[0] != n ||
+   weights.maxSizes[1] != k || weights.maxSizes[2] != 6) {
+   weights.maxSizes[0] = n;
+   weights.maxSizes[1] = k;
+   weights.maxSizes[2] = 6;
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (selected_scale.dims != 3 || selected_scale.maxSizes[0] != n ||
+   selected_scale.maxSizes[1] != 1 ||
+   selected_scale.maxSizes[2] != 6) {
+   selected_scale.maxSizes[0] = n;
+   selected_scale.maxSizes[1] = 1;
+   selected_scale.maxSizes[2] = 6;
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   out->indexSpaceGeometry[0] = q16.maxSizes[1];
+   q16.maxSizes[0] - 1);
+   q16.maxSizes[2] - 1);
+   s16.maxSizes[0] - 1);
+   s16.maxSizes[2] - 1);
+   channel.maxSizes[2] - 1);
+   return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_prefill_flash_kv_gaudi2, custom_deepseek_v41_prefill_flash_mask_gaudi2
+   if (p->inputTensorNr != 3) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (p->outputTensorNr != 1) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if (ids.dims != 2 || ids.dataType != DATA_I32 || ids.maxSizes[0] < 1 || ids.maxSizes[0] > 640 ||
+   ids.maxSizes[1] < 1 || ids.maxSizes[1] > 512 || lengths.dims != 1 ||
+   lengths.dataType != DATA_I32 || lengths.maxSizes[0] != ids.maxSizes[1])
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   const unsigned columns = ids.maxSizes[0], tokens = ids.maxSizes[1];
+   if (sink.dims != 1 || sink.dataType != DATA_F32 || sink.maxSizes[0] < 1 || sink.maxSizes[0] > 64 ||
+   !p->nodeParams.nodeParams || p->nodeParams.nodeParamsSize != sizeof(int))
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (rows < 1) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (y.dims != 3 || y.dataType != DATA_F32 || y.maxSizes[0] != columns + 1 ||
+   y.maxSizes[1] != sink.maxSizes[0] || y.maxSizes[2] != tokens)
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   out->indexSpaceGeometry[1] = sink.maxSizes[0];
+   if (cache.dims != 2 || cache.dataType != DATA_BF16 || cache.maxSizes[0] != 512 || cache.maxSizes[1] < 1)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (y.dims != 3 || y.dataType != DATA_BF16 || y.maxSizes[0] != 512 ||
+   y.maxSizes[1] != columns + 1 || y.maxSizes[2] != tokens)
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_prefill_index_reduce_gaudi2
+   if (!p || !out || !p->nodeParams.nodeParams || p->nodeParams.nodeParamsSize != sizeof(int))
+   return GLUE_FAILED;
+   if (ratio != 1 && ratio != 2) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (p->inputTensorNr != 4) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (p->outputTensorNr != 1) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if (y.dims != 2 || y.dataType != DATA_F32 || y.maxSizes[0] < 128 ||
+   y.maxSizes[0] > 2048 || y.maxSizes[0] % 128 ||
+   y.maxSizes[1] < 1 || y.maxSizes[1] > 8192) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   const unsigned columns = y.maxSizes[0], tokens = y.maxSizes[1];
+   if (x.dataType != (i < 2 ? DATA_BF16 : DATA_I32)) return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (x.dims != 3 || x.maxSizes[0] != columns || x.maxSizes[1] != 32 || x.maxSizes[2] != tokens)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (x.dims != 2 || x.maxSizes[0] != 32 || x.maxSizes[1] != tokens)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (x.dims != 1 || x.maxSizes[0] != (i == 2 ? tokens : columns))
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_prefill_main_decode_gaudi2
+   if (!p || !out) return GLUE_FAILED;
+   if (p->inputTensorNr != 3) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (p->outputTensorNr != 1) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if (!p->nodeParams.nodeParams || p->nodeParams.nodeParamsSize != sizeof(int))
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if ((ratio != 0 && ratio != 1 && ratio != 2) || cache.dims != 2 || cache.maxSizes[0] != 288 ||
+   cache.dataType != DATA_U8 || !cache.maxSizes[1] || cache.maxSizes[1] > 1048704 ||
+   pages.dims != 1 || pages.dataType != DATA_I32 || !pages.maxSizes[0] ||
+   pages.maxSizes[0] > 8193 || rows.dims != 1 || rows.dataType != DATA_I32 ||
+   !rows.maxSizes[0] || rows.maxSizes[0] > 65536 || result.dims != 2 ||
+   result.dataType != DATA_BF16 || result.maxSizes[0] != 512 ||
+   result.maxSizes[1] != rows.maxSizes[0] ||
+   (ratio == 0 && cache.maxSizes[1] < rows.maxSizes[0]))
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   out->indexSpaceGeometry[0] = rows.maxSizes[0];
+   if (capacity < size) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_prefill_mhc_post_gaudi2, custom_deepseek_v41_prefill_mhc_collapse_gaudi2, custom_deepseek_v41_prefill_mhc_rrms_bf16_gaudi2, custom_deepseek_v41_prefill_mhc_post_prepare_gaudi2
+   if (in->inputTensorNr != 4) { in->inputTensorNr = 4; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+   if (in->outputTensorNr != 1) { in->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+   if (g.dataType != dtype) { g.dataType=dtype; return GLUE_INCOMPATIBLE_DATA_TYPE; }
+   if (x.dims!=2 || x.maxSizes[0]!=5120 || x.maxSizes[1]<1 || x.maxSizes[1]>8192 ||
+   r.dims!=3 || r.maxSizes[0]!=5120 || r.maxSizes[1]!=4 || r.maxSizes[2]!=x.maxSizes[1] ||
+   p.dims!=2 || p.maxSizes[0]!=4 || p.maxSizes[1]!=x.maxSizes[1] ||
+   c.dims!=3 || c.maxSizes[0]!=4 || c.maxSizes[1]!=4 || c.maxSizes[2]!=x.maxSizes[1])
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (y.dims!=3 || y.maxSizes[0]!=5120 || y.maxSizes[1]!=4 || y.maxSizes[2]!=x.maxSizes[1])
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   out->indexSpaceGeometry[1]=x.maxSizes[1];
+   } else { m.indexSpaceDim=0; m.a=0; m.start_b=0; m.end_b=g.maxSizes[d]-1; }
+   if (capacity<out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+   if (in->inputTensorNr != 2) { in->inputTensorNr = 2; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+   if (in->outputTensorNr != 1) { in->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+   if (r.dataType != DATA_BF16) { r.dataType=DATA_BF16; return GLUE_INCOMPATIBLE_DATA_TYPE; }
+   if (p.dataType != DATA_F32) { p.dataType=DATA_F32; return GLUE_INCOMPATIBLE_DATA_TYPE; }
+   if (y.dataType != DATA_BF16) { y.dataType=DATA_BF16; return GLUE_INCOMPATIBLE_DATA_TYPE; }
+   if (r.dims!=3 || r.maxSizes[0]!=5120 || r.maxSizes[1]!=4 ||
+   r.maxSizes[2]<1 || r.maxSizes[2]>8192 ||
+   p.dims!=2 || p.maxSizes[0]!=4 || p.maxSizes[1]!=r.maxSizes[2])
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (y.dims!=2 || y.maxSizes[0]!=5120 || y.maxSizes[1]!=r.maxSizes[2])
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   out->indexSpaceGeometry[1]=r.maxSizes[2];
+   else { m.indexSpaceDim=0; m.a=0; m.start_b=0; m.end_b=g.maxSizes[d]-1; }
+   if (capacity<out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+   if (in->inputTensorNr != 1) { in->inputTensorNr = 1; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+   if (in->outputTensorNr != 1) { in->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+   if (r.dataType != DATA_BF16) { r.dataType=DATA_BF16; return GLUE_INCOMPATIBLE_DATA_TYPE; }
+   if (y.dataType != DATA_F32) { y.dataType=DATA_F32; return GLUE_INCOMPATIBLE_DATA_TYPE; }
+   if (r.dims!=3 || r.maxSizes[0]!=5120 || r.maxSizes[1]!=4 ||
+   r.maxSizes[2]<1 || r.maxSizes[2]>8192)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (y.dims!=2 || y.maxSizes[0]!=1 || y.maxSizes[1]!=r.maxSizes[2])
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   out->indexSpaceGeometry[0]=r.maxSizes[2];
+   else { m.indexSpaceDim=0; m.a=0; m.start_b=0; m.end_b=r.maxSizes[d]-1; }
+   if (capacity<out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+   if (in->inputTensorNr != 5) { in->inputTensorNr = 5; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+   if (in->outputTensorNr != 3) { in->outputTensorNr = 3; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+   if (in->inputTensors[i].geometry.dataType != input_types[i]) {
+   in->inputTensors[i].geometry.dataType=input_types[i]; return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (in->outputTensors[i].geometry.dataType != output_types[i]) {
+   in->outputTensors[i].geometry.dataType=output_types[i]; return GLUE_INCOMPATIBLE_DATA_TYPE;
+   const unsigned tokens=x.maxSizes[1];
+   if (x.dims!=2 || x.maxSizes[0]!=5120 || tokens<1 || tokens>8192 ||
+   r.dims!=3 || r.maxSizes[0]!=5120 || r.maxSizes[1]!=4 || r.maxSizes[2]!=tokens ||
+   p.dims!=2 || p.maxSizes[0]!=4 || p.maxSizes[1]!=tokens ||
+   c.dims!=3 || c.maxSizes[0]!=4 || c.maxSizes[1]!=4 || c.maxSizes[2]!=tokens ||
+   n.dims!=2 || n.maxSizes[0]!=4 || n.maxSizes[1]!=tokens)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (ro.dims!=3 || ro.maxSizes[0]!=5120 || ro.maxSizes[1]!=4 || ro.maxSizes[2]!=tokens ||
+   co.dims!=2 || co.maxSizes[0]!=5120 || co.maxSizes[1]!=tokens ||
+   rms.dims!=2 || rms.maxSizes[0]!=1 || rms.maxSizes[1]!=tokens)
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   else { m.indexSpaceDim=0; m.a=0; m.start_b=0; m.end_b=g.maxSizes[d]-1; }
+   if (capacity<out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_prefill_permuted_bf16_gaudi2
+   if (capacity < instance->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_prefill_q_scale_rope_gaudi2, custom_deepseek_v41_prefill_q_scale_rope_bf16_gaudi2
+   if (p->inputTensorNr != 5) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (p->outputTensorNr != 1) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if (y.dims != 2 || y.dataType != DATA_BF16 || y.maxSizes[0] != 16384 ||
+   y.maxSizes[1] < 1 || y.maxSizes[1] > 8192) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   const unsigned tokens = y.maxSizes[1];
+   if (x.dataType != type) return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (x.dims != 1 || x.maxSizes[0] != tokens) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (x.dims != 2 || x.maxSizes[0] != 64 || x.maxSizes[1] < 1 || x.maxSizes[1] > 1048576)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (x.dims != 2 || x.maxSizes[0] != (i == 2 ? 1u : 16384u) ||
+   x.maxSizes[1] != (i == 1 ? 1u : tokens)) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_prefill_sparse_kv_bf16_gaudi2, custom_deepseek_v41_prefill_sparse_exp_bf16_gaudi2, custom_deepseek_v41_prefill_sparse_normalize_bf16_gaudi2
+   if (p->inputTensorNr != input_count) { p->inputTensorNr = input_count; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+   if (p->outputTensorNr != output_count) { p->outputTensorNr = output_count; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+   const unsigned tokens = x.maxSizes[kind_ == Gather ? 1 : 2];
+   if (!tokens || tokens > 32) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   const unsigned width = x.maxSizes[0];
+   if (x.dims != 2 || x.dataType != DATA_I32 || !width || width > 640 || width % 64 ||
+   cache.dims != 2 || cache.dataType != DATA_BF16 || cache.maxSizes[0] != 512 ||
+   !cache.maxSizes[1] || cache.maxSizes[1] > 131072 ||
+   lengths.dims != 1 || lengths.dataType != DATA_I32 || lengths.maxSizes[0] != tokens)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (kv.dims != 3 || kv.dataType != DATA_BF16 || kv.maxSizes[0] != 512 ||
+   kv.maxSizes[1] != width || kv.maxSizes[2] != tokens ||
+   mask.dims != 2 || mask.dataType != DATA_F32 ||
+   mask.maxSizes[0] != width || mask.maxSizes[1] != tokens)
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   const unsigned width = x.maxSizes[0], heads = x.maxSizes[1];
+   if (x.dims != 3 || x.dataType != DATA_F32 || !width || width > 640 || width % 64 ||
+   p->inputTensors[1].geometry.dims != 2 || p->inputTensors[1].geometry.dataType != DATA_F32 ||
+   p->inputTensors[1].geometry.maxSizes[0] != width ||
+   p->inputTensors[1].geometry.maxSizes[1] != tokens ||
+   p->inputTensors[2].geometry.dims != 1 || p->inputTensors[2].geometry.dataType != DATA_F32 ||
+   p->inputTensors[2].geometry.maxSizes[0] != heads ||
+   p->inputTensors[3].geometry.dims != 1 || p->inputTensors[3].geometry.dataType != DATA_F32 ||
+   p->inputTensors[3].geometry.maxSizes[0] != 1)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (prob.dims != 3 || prob.dataType != DATA_BF16 || prob.maxSizes[0] != width ||
+   prob.maxSizes[1] != heads || prob.maxSizes[2] != tokens ||
+   inverse.dims != 3 || inverse.dataType != DATA_F32 || inverse.maxSizes[0] != 1 ||
+   inverse.maxSizes[1] != heads || inverse.maxSizes[2] != tokens)
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   const unsigned heads = x.maxSizes[1];
+   if (x.dims != 3 || x.dataType != DATA_F32 || x.maxSizes[0] != 512 || !heads || heads > 64 ||
+   p->inputTensors[1].geometry.dims != 3 || p->inputTensors[1].geometry.dataType != DATA_F32 ||
+   p->inputTensors[1].geometry.maxSizes[0] != 1 ||
+   p->inputTensors[1].geometry.maxSizes[1] != heads ||
+   p->inputTensors[1].geometry.maxSizes[2] != tokens)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (y.dims != 3 || y.dataType != DATA_BF16 || y.maxSizes[0] != 512 ||
+   y.maxSizes[1] != heads || y.maxSizes[2] != tokens)
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_prefill_topk_threshold_gaudi2, custom_deepseek_v41_prefill_topk_emit_gaudi2
+   if (!p || !out || !p->nodeParams.nodeParams || p->nodeParams.nodeParamsSize != 2 * sizeof(int))
+   return GLUE_FAILED;
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (p->inputTensorNr != (emit_ ? 2u : 1u)) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (p->outputTensorNr != (emit_ ? 2u : 1u)) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   const unsigned batch = score.maxSizes[1];
+   return g.dims == 2 && g.maxSizes[0] == n && g.maxSizes[1] == batch && g.dataType == dtype;
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (!shape(p->inputTensors[1].geometry, 18, DATA_I32)) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   !shape(p->outputTensors[1].geometry, width, DATA_I32)) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   } else if (!shape(p->outputTensors[0].geometry, 18, DATA_I32)) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_prefix_layout_r1_i32_gaudi2, custom_deepseek_v41_prefix_layout_r2_i32_gaudi2
+   if(in->inputTensorNr!=3){in->inputTensorNr=3;return GLUE_INCOMPATIBLE_INPUT_COUNT;}
+   if(in->outputTensorNr!=3){in->outputTensorNr=3;return GLUE_INCOMPATIBLE_OUTPUT_COUNT;}
+   if(in->inputTensors[i].geometry.dataType!=DATA_I32 || in->outputTensors[i].geometry.dataType!=DATA_I32)
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   const auto tokens=s.maxSizes[1];
+   if(s.dims!=2 || s.maxSizes[0]!=512 || !tokens || tokens>6 || p.dims!=1 || p.maxSizes[0]!=tokens ||
+   b.dims!=1 || b.maxSizes[0]<8)return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if(r.dims!=2 || r.maxSizes[0]!=768 || r.maxSizes[1]!=1 || a.dims!=2 || a.maxSizes[0]!=640 ||
+   a.maxSizes[1]!=tokens || l.dims!=1 || l.maxSizes[0]!=tokens)return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if(capacity<out->kernel.elfSize)return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_q_scale_rope_gaudi2
+   if (!p || !out) return GLUE_FAILED;
+   if (p->inputTensorNr != 5) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (p->outputTensorNr != 1) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if (y.dataType != DATA_BF16) return GLUE_INCOMPATIBLE_DATA_TYPE;
+   const auto rows = y.maxSizes[1];
+   if (y.dims != 2 || y.maxSizes[0] != 16384 || rows < 1 || rows > 64)
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (x.dataType != (i == 3 ? DATA_I32 : DATA_F32)) return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (x.dims != (i == 3 ? 1u : 2u) ||
+   x.maxSizes[0] != (i < 2 ? 16384u : i == 4 ? 64u : i == 3 ? rows : 1u) ||
+   (i == 4 ? (!x.maxSizes[1] || x.maxSizes[1] > 1048576u) :
+   (i != 3 && x.maxSizes[1] != (i == 1 ? 1u : rows)))) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_qnorm_quant_gaudi2
+   if (!p || !out || !p->nodeParams.nodeParams || p->nodeParams.nodeParamsSize != 2 * sizeof(float))
+   return GLUE_FAILED;
+   if (p->inputTensorNr != 2) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (p->outputTensorNr != 2) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if (x.dataType != DATA_BF16 || w.dataType != DATA_BF16 || q.dataType != DATA_F8_143 || s.dataType != DATA_F32)
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   const auto width = x.maxSizes[0], rows = x.maxSizes[1];
+   if (x.dims != 2 || width != 1280 || rows < 1 || rows > 512 ||
+   w.dims != 1 || w.maxSizes[0] != width || q.dims != 2 || q.maxSizes[0] != width ||
+   q.maxSizes[1] != rows || s.dims != 2 || s.maxSizes[0] != 1 || s.maxSizes[1] != rows)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (!(scalar[0] > 0) || !std::isnormal(scalar[0]) || scalar[1] != 1.0f / float(width))
+   return GLUE_FAILED;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_quant_roundtrip_wide_bf16_gaudi2, custom_deepseek_v41_quant_roundtrip_bf16_gaudi2
+   if (in->inputTensorNr != 1) {
+   return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (in->outputTensorNr != 1) {
+   return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if (geometry.dataType != DATA_BF16) {
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (geometry.dims != 2 || geometry.maxSizes[0] == 0 || geometry.maxSizes[0] % 32 ||
+   geometry.maxSizes[0] > 131072 || geometry.maxSizes[1] == 0 || geometry.maxSizes[1] > 8192 ||
+   geometry.maxSizes[0] != shape.maxSizes[0] || geometry.maxSizes[1] != shape.maxSizes[1]) {
+   out->indexSpaceGeometry[0] = (shape.maxSizes[0] + width - 1) / width;
+   out->indexSpaceGeometry[1] = shape.maxSizes[1];
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_reindex_compact_gaudi2
+   if (!p || !out) return GLUE_FAILED;
+   if (p->inputTensorNr != 2) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (p->outputTensorNr != 3) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if (!p->nodeParams.nodeParams || p->nodeParams.nodeParamsSize != sizeof(int))
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if ((ratio != 1 && ratio != 2) || pool.dims != 2 || pool.dataType != DATA_I32 ||
+   pool.maxSizes[0] != 2048 || pool.maxSizes[1] < 1 || pool.maxSizes[1] > 64 ||
+   pos.dims != 1 || pos.dataType != DATA_I32 || pos.maxSizes[0] != pool.maxSizes[1])
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (g.dataType != DATA_I32 || g.dims != (i < 2 ? 2u : 1u) ||
+   g.maxSizes[0] != (i < 2 ? 2048u : pool.maxSizes[1]) ||
+   (i < 2 && g.maxSizes[1] != pool.maxSizes[1])) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   out->indexSpaceGeometry[0] = pool.maxSizes[1];
+   if (capacity < size) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_prefill_rope_inverse_bf16_gaudi2, custom_deepseek_v41_prefill_rope_bf16_gaudi2, custom_deepseek_v41_rope_inverse_bf16_gaudi2, custom_deepseek_v41_rope_bf16_gaudi2
+   if(in->inputTensorNr != 3){in->inputTensorNr=3;return GLUE_INCOMPATIBLE_INPUT_COUNT;}
+   if(in->outputTensorNr != 1){in->outputTensorNr=1;return GLUE_INCOMPATIBLE_OUTPUT_COUNT;}
+   if(x.dataType!=DATA_BF16 || p.dataType!=DATA_I32 || t.dataType!=DATA_F32 || y.dataType!=DATA_BF16)
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if(x.dims!=3 || x.maxSizes[0]%128 || !x.maxSizes[0] || x.maxSizes[0]>512 ||
+   !x.maxSizes[1] || x.maxSizes[1]>128 || !x.maxSizes[2] || x.maxSizes[2]>(prefill_ ? 8192 : 64) ||
+   p.dims!=1 || p.maxSizes[0]!=x.maxSizes[2] || t.dims!=2 || t.maxSizes[0]!=64 || !t.maxSizes[1])
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if(y.dims!=3 || y.maxSizes[0]!=x.maxSizes[0] || y.maxSizes[1]!=x.maxSizes[1] || y.maxSizes[2]!=x.maxSizes[2])
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   out->indexSpaceGeometry[1]=x.maxSizes[1];
+   out->indexSpaceGeometry[2]=x.maxSizes[2];
+   out->inputTensorAccessPattern[0].mapping[d]={d,1,0,d==0?float(x.maxSizes[0]-1):0};
+   if(capacity<out->kernel.elfSize)return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_route_order_gaudi2, custom_deepseek_v41_route_reduce_gaudi2, custom_deepseek_v41_route_pack_gaudi2
+   if (!p || !out) return GLUE_FAILED;
+   if (p->inputTensorNr != 1 || p->outputTensorNr != 1) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   const uint64_t r=ids.maxSizes[0];
+   if (ids.dataType != DATA_I32 || ids.dims != 2 || ids.maxSizes[1] != 1 ||
+   !r || r>384 || r%6 || inverse.dataType != DATA_I32 || inverse.dims != 1 || inverse.maxSizes[0] != r)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (capacity<out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+   if (p->inputTensorNr != inputs) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (p->outputTensorNr != outputs) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   const uint64_t h = x.maxSizes[0], routes = ids.maxSizes[0];
+   ids.dataType != DATA_I32 || ids.dims != (reduce_ ? 1u : 2u) ||
+   (!reduce_ && ids.maxSizes[1] != 1)) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (x.dataType != DATA_BF16 || x.dims != 3 || x.maxSizes[1] != 1 || x.maxSizes[2] != routes)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (y.dataType != DATA_BF16 || y.dims != 2 || y.maxSizes[0] != h || y.maxSizes[1] != batch)
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (inverse.dataType != DATA_I32 || inverse.dims != 1 || inverse.maxSizes[0] != routes ||
+   x.dataType != DATA_U8 || x.dims != 2 || x.maxSizes[1] != batch ||
+   s.dataType != DATA_F32 || s.dims != 2 || s.maxSizes[0] != 1 || s.maxSizes[1] != batch ||
+   r.dataType != DATA_F32 || r.dims != 2 || r.maxSizes[0] != routes || r.maxSizes[1] != 1)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (y.dataType != types[i] || y.dims != dims[i]) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (y.maxSizes[d] != sizes[i][d]) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_router_logits_top6_gaudi2
+   if (!p || !out) return GLUE_FAILED;
+   if (p->inputTensorNr != 4) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (p->outputTensorNr != 2) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   const auto tokens = x.maxSizes[1];
+   if (x.dataType != DATA_F32 || x.dims != 2 ||
+   x.maxSizes[0] != 384 || tokens < 1 || tokens > 8192)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (t.dims != 1 || t.maxSizes[0] != (i == 3 ? tokens : 384) ||
+   t.dataType != (i == 3 ? DATA_I8 : DATA_F32))
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (t.dims != 2 || t.maxSizes[0] != 6 ||
+   t.maxSizes[1] != tokens ||
+   t.dataType != (i == 0 ? DATA_I32 : DATA_F32))
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_router_top6_gaudi2
+   if (!p || !out) return GLUE_FAILED;
+   if (p->inputTensorNr != 4) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (p->outputTensorNr != 2) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   const auto tokens = x.maxSizes[1];
+   if (x.dataType != DATA_F32 || x.dims != 2 || x.maxSizes[0] != 384 || tokens < 1 || tokens > 8192)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (t.dims != 1 || t.maxSizes[0] != (i == 3 ? tokens : 384) ||
+   t.dataType != (i == 3 ? DATA_I8 : DATA_F32)) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (t.dims != 2 || t.maxSizes[0] != 6 || t.maxSizes[1] != tokens ||
+   t.dataType != (i == 0 ? DATA_I32 : DATA_F32)) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_selected_kv_vector_scales_bf16_gaudi2, custom_deepseek_v41_selected_kv_vec_ordered_bf16_gaudi2, custom_deepseek_v41_selected_kv_vec_cache_bf16_gaudi2, custom_deepseek_v41_selected_kv_vec_bf16_gaudi2, custom_deepseek_v41_selected_kv_valid_cache_ordered_bf16_gaudi2, custom_deepseek_v41_selected_kv_valid_ordered_bf16_gaudi2, custom_deepseek_v41_selected_kv_cache_ordered_bf16_gaudi2, custom_deepseek_v41_selected_kv_ordered_bf16_gaudi2, custom_deepseek_v41_selected_kv_bf16_gaudi2
+   if (in->inputTensorNr != 3) { in->inputTensorNr = 3; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+   if (in->outputTensorNr != 2) { in->outputTensorNr = 2; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+   const auto slots = in->inputTensors[2].geometry.maxSizes[0];
+   if (g.dataType != types[i]) { g.dataType = types[i]; return GLUE_INCOMPATIBLE_DATA_TYPE; }
+   if (i == 0) size &= g.maxSizes[0] == 528 && g.maxSizes[1] > 0 && g.maxSizes[1] <= 64 * 256;
+   if (i == 1) size &= g.maxSizes[0] == 288 && g.maxSizes[1] > 0 &&
+   g.maxSizes[1] <= 0x7fffffffULL - 64 * 256;
+   g.maxSizes[0] == slots && g.maxSizes[1] == 1;
+   if (i == 3) size &= g.maxSizes[0] == 512 && g.maxSizes[1] == slots;
+   access.mapping[0].end_b = static_cast<float>(g.maxSizes[0] - 1);
+   access.mapping[1].end_b = static_cast<float>(g.maxSizes[1] - 1);
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+   if (in->inputTensorNr != inputs) { in->inputTensorNr = inputs; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+   if (in->outputTensorNr != 2) { in->outputTensorNr = 2; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+   const auto slots = in->inputTensors[2].geometry.maxSizes[0];
+   if (vector_ && ordered_ && !valid_only_) return GLUE_FAILED;
+   if (g.dataType != types[i]) { g.dataType = types[i]; return GLUE_INCOMPATIBLE_DATA_TYPE; }
+   if (i == 0) size &= g.maxSizes[0] == 528 && g.maxSizes[1] > 0 && g.maxSizes[1] <= 512;
+   if (i == 1) size &= (g.maxSizes[0] == 288 || g.maxSizes[0] == 528) && g.maxSizes[1] > 0 && g.maxSizes[1] <= 512;
+   if (i == 2 || i == 4) size &= slots > 0 && slots <= 1024 && g.maxSizes[0] == slots && g.maxSizes[1] == 1;
+   if (i == 3) size &= g.maxSizes[0] == 512 && g.maxSizes[1] == slots;
+   if (completion.dataType != DATA_I32) return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (completion.dims != 1 || completion.maxSizes[0] != 16) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (completion.dataType != DATA_I32) return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (completion.dims != 1 || completion.maxSizes[0] != 36) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_selected_mla_gather_gaudi2, custom_deepseek_v41_selected_mla_softmax_gaudi2
+   if (in->inputTensorNr != inputs) { in->inputTensorNr = inputs; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+   if (in->outputTensorNr != outputs) { in->outputTensorNr = outputs; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+   return t.geometry.dataType == type && t.geometry.dims == dims && t.geometry.maxSizes[0] == width;
+   const uint64_t width = input.maxSizes[0], tokens = input.maxSizes[gather_ ? 1 : 2];
+   if (!width || width > 640 || width % 64 || !tokens || tokens > 64) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   !in->inputTensors[0].geometry.maxSizes[1] || in->inputTensors[0].geometry.maxSizes[1] > 131072 ||
+   !matches(in->inputTensors[2], DATA_I32, 1, tokens)) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   in->outputTensors[i].geometry.maxSizes[1] != width ||
+   in->outputTensors[i].geometry.maxSizes[2] != tokens) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   in->outputTensors[2].geometry.maxSizes[1] != tokens) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   const auto heads = input.maxSizes[1];
+   in->inputTensors[1].geometry.maxSizes[1] != tokens ||
+   !matches(in->inputTensors[3], DATA_F32, 1, 1)) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   in->outputTensors[0].geometry.maxSizes[1] != heads ||
+   in->outputTensors[0].geometry.maxSizes[2] != tokens) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_selected_packed_mla_gather_gaudi2, custom_deepseek_v41_selected_packed_mla_vector_gaudi2
+   if(!in||!out)return GLUE_FAILED;
+   if(in->inputTensorNr!=5)return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if(in->outputTensorNr!=3)return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if(swa.dims!=2||swa.dataType!=DATA_U8||swa.maxSizes[0]!=528||!swa.maxSizes[1]||swa.maxSizes[1]>16384||
+   main.dims!=2||main.dataType!=DATA_U8||main.maxSizes[0]!=288||!main.maxSizes[1]||main.maxSizes[1]>0x7fffbfffULL||
+   rows.dims!=2||rows.dataType!=DATA_I32||rows.maxSizes[1]!=1||!rows.maxSizes[0]||rows.maxSizes[0]>40960||
+   ids.dims!=2||ids.dataType!=DATA_I32||!ids.maxSizes[0]||ids.maxSizes[0]>640||ids.maxSizes[0]%64||
+   !ids.maxSizes[1]||ids.maxSizes[1]>64||lengths.dims!=1||lengths.dataType!=DATA_I32||
+   lengths.maxSizes[0]!=ids.maxSizes[1])return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   const auto width=ids.maxSizes[0], batch=ids.maxSizes[1];
+   if(output.dims!=3||output.dataType!=(i?DATA_F32:DATA_BF16)||output.maxSizes[0]!=512||
+   output.maxSizes[1]!=width||output.maxSizes[2]!=batch)return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if(output.dims!=2||output.dataType!=DATA_F32||output.maxSizes[0]!=width||output.maxSizes[1]!=batch)
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if(capacity<out->kernel.elfSize)return GLUE_INSUFFICIENT_ELF_BUFFER;
+   std::memcpy(out->kernel.kernelElf,first,out->kernel.elfSize);return GLUE_SUCCESS;
+
+## custom_deepseek_v41_state_rows_write_u8_gaudi2, custom_deepseek_v41_state_rows_write_bf16_gaudi2, custom_deepseek_v41_state_rows_write_f32_gaudi2, custom_deepseek_v41_state_rows_read_u8_gaudi2, custom_deepseek_v41_state_rows_read_bf16_gaudi2, custom_deepseek_v41_state_rows_read_f32_gaudi2
+   if(!p||!out||mode_>=6)return GLUE_FAILED;
+   if(p->inputTensorNr!=3)return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if(p->outputTensorNr!=1)return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if(cache.dims!=2||cache.dataType!=dtype||cache.maxSizes[0]<1||cache.maxSizes[0]>32768||
+   cache.maxSizes[1]<1||rows.dims!=1||rows.dataType!=DATA_I32||rows.maxSizes[0]<1||rows.maxSizes[0]>4096)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   const auto batch=rows.maxSizes[0];
+   if(data.dims!=1||data.dataType!=DATA_I32||data.maxSizes[0]!=batch)return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if(result.dims!=2||result.dataType!=dtype||result.maxSizes[0]!=cache.maxSizes[0]||result.maxSizes[1]!=batch)
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if(data.dims!=2||data.dataType!=dtype||data.maxSizes[0]!=cache.maxSizes[0]||data.maxSizes[1]!=batch)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if(result.dims!=1||result.dataType!=DATA_I32||result.maxSizes[0]!=batch)return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if(read){access.mapping[0]={0,0,0,float(cache.maxSizes[0]-1)};access.mapping[1]={0,1,0,0};}
+   if(capacity<size)return GLUE_INSUFFICIENT_ELF_BUFFER;
+   std::memcpy(out->kernel.kernelElf,starts[mode_],size);return GLUE_SUCCESS;
+
+## custom_deepseek_v41_swa_pack_write_bf16_gaudi2, custom_deepseek_v41_swa_pack_bf16_gaudi2
+   if (in->inputTensorNr != inputs) { in->inputTensorNr = inputs; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+   if (in->outputTensorNr != 1) { in->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+   const auto width = value.maxSizes[0], rows = value.maxSizes[1];
+   if (value.dataType != DATA_BF16) return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (value.dims != 2 || width == 0 || width % 32 || width > 16384 || rows == 0 || rows > 8192 ||
+   (write_ && (rows != 1 || width != 512))) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (cache.dataType != DATA_U8 || position.dataType != DATA_I32 || result.dataType != DATA_I32)
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (cache.dims != 2 || cache.maxSizes[0] != 528 || cache.maxSizes[1] == 0 || cache.maxSizes[1] > 512 ||
+   position.dims != 1 || position.maxSizes[0] != 1) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (result.dims != 1 || result.maxSizes[0] != 16) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (result.dataType != DATA_U8) return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (result.dims != 2 || result.maxSizes[0] != width + width / 32 || result.maxSizes[1] != rows)
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_woa_quant_gaudi2, custom_deepseek_v41_woa_rope_quant_gaudi2, custom_deepseek_v41_mla_product_rope_quant_gaudi2, custom_deepseek_v41_woa_scale_gaudi2, custom_deepseek_v41_woa_scale_roundtrip_gaudi2, custom_deepseek_v41_woa_scale_roundtrip_wide_gaudi2
+   if (!p || !out) return GLUE_FAILED;
+   if (p->inputTensorNr != (quant_ ? (rope_ ? 3u : 1u) : 3u)) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (p->outputTensorNr != (quant_ ? 2u : 1u)) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   const auto tokens = product_ ? 1 : (quant_ ? a.maxSizes[2] : a.maxSizes[1]);
+   if (tokens < 1 || tokens > 8192 || a.dims != (product_ ? 2u : 3u) || b.dims != 3)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (a.dataType != (product_ ? DATA_F32 : DATA_BF16) ||
+   b.dataType != DATA_F8_143 || s.dataType != DATA_F32)
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   ? (a.maxSizes[0] == 512 && a.maxSizes[1] == 32)
+   ? (a.maxSizes[0] == 512 && a.maxSizes[1] == 32)
+   : (a.maxSizes[0] == 4096 && a.maxSizes[1] == 4);
+   if (!valid_input || b.maxSizes[0] != 4096 ||
+   b.maxSizes[1] != tokens || b.maxSizes[2] != 4 || s.dims != 3 ||
+   s.maxSizes[0] != 1 || s.maxSizes[1] != tokens || s.maxSizes[2] != 4)
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (positions.dataType != DATA_I32 || positions.dims != 1 || positions.maxSizes[0] != tokens ||
+   phase.dataType != DATA_F32 || phase.dims != 2 || phase.maxSizes[0] != 64 || !phase.maxSizes[1])
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (a.dataType != DATA_F32 || sw.dataType != DATA_F32 || sx.dataType != DATA_F32 || b.dataType != DATA_BF16)
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (a.maxSizes[0] != 1024 || a.maxSizes[2] != 4 || b.maxSizes[0] != 1024 || b.maxSizes[1] != 4 ||
+   b.maxSizes[2] != tokens || sw.dims != 3 || sx.dims != 3 || sw.maxSizes[0] != 1024 ||
+   sw.maxSizes[1] != 1 || sw.maxSizes[2] != 4 || sx.maxSizes[0] != 1 || sx.maxSizes[1] != tokens ||
+   sx.maxSizes[2] != 4) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_woa_stage_gaudi2
+   if (!p || !out) return GLUE_FAILED;
+   if (p->inputTensorNr != 1) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (p->outputTensorNr != 1) return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if (t.dims != 3 || t.dataType != DATA_F8_143 || t.maxSizes[0] != 1024 ||
+   t.maxSizes[1] != 4096 || t.maxSizes[2] != 4) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_bf16_identity_gaudi2, custom_deepseek_v4_bf16_identity_gaudi2
+   tensor.geometry.maxSizes[0] == dim0 &&
+   tensor.geometry.maxSizes[1] == dim1;
+   if (in->inputTensorNr != 1) {
+   return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (in->outputTensorNr != 1) {
+   return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   const auto width = v41_ ? in->inputTensors[0].geometry.maxSizes[0] : kHidden;
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   in->outputTensors[0].geometry.maxSizes[0] = width;
+   in->outputTensors[0].geometry.maxSizes[1] = 1;
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v4_dequant_gather_bf16_gaudi2, custom_deepseek_v4_dual_dequant_gather_bf16_gaudi2, custom_deepseek_v4_local_dual_dequant_gather_bf16_gaudi2
+   if (inDefs->inputTensorNr != kInputCount) {
+   if (inDefs->outputTensorNr != kOutputCount) {
+   output.geometry.dims != 2) {
+   const uint64_t storageBytes = cacheStorageU8.geometry.maxSizes[0];
+   const uint64_t firstSlots = indices.geometry.maxSizes[0];
+   cacheGeometry.geometry.maxSizes[0] == 4 && firstSlots > 0;
+   inDefs->inputTensors[secondStorageIndex].geometry.maxSizes[0];
+   inDefs->inputTensors[secondIndicesIndex].geometry.maxSizes[0];
+   inDefs->inputTensors[secondGeometryIndex].geometry.maxSizes[0] ==
+   inputsMatch && inDefs->inputTensors[3].geometry.maxSizes[0] > 0 &&
+   inDefs->inputTensors[4].geometry.maxSizes[0] > 0 &&
+   inDefs->inputTensors[4].geometry.maxSizes[1] > 0 &&
+   inDefs->inputTensors[5].geometry.maxSizes[0] > 0 &&
+   inDefs->inputTensors[6].geometry.maxSizes[0] > 0;
+   output.geometry.maxSizes[0] == kHeadDim &&
+   output.geometry.maxSizes[1] == outputSlots;
+   output.geometry.maxSizes[0] = kHeadDim;
+   output.geometry.maxSizes[1] = outputSlots;
+   inDefs->inputTensors[3].geometry.maxSizes[0] - 1));
+   inDefs->inputTensors[4].geometry.maxSizes[0] - 1));
+   inDefs->inputTensors[4].geometry.maxSizes[1] - 1));
+   inDefs->inputTensors[5].geometry.maxSizes[0] - 1));
+   inDefs->inputTensors[6].geometry.maxSizes[0] - 1));
+
+## custom_deepseek_v4_fill_short_topk_i32_gaudi2
+   if (inDefs->inputTensorNr != kInputCount) {
+   if (inDefs->outputTensorNr != kOutputCount) {
+   output.geometry.maxSizes[0] == 512 &&
+   output.geometry.maxSizes[1] > 0 &&
+   positions.geometry.maxSizes[0] == output.geometry.maxSizes[1];
+   const uint64_t batchSize = output.geometry.maxSizes[1];
+   if (validCounts.geometry.dims != 1 ||
+   validCounts.geometry.maxSizes[0] != batchSize) {
+   validCounts.geometry.maxSizes[0] = batchSize;
+
+## custom_deepseek_v4_flashmla_splitkv_partial_fp8_gaudi2, custom_deepseek_v4_flashmla_splitkv_partial_tiled_fp8_gaudi2, custom_deepseek_v4_flashmla_splitkv_combine_gaudi2
+   if (inDefs->inputTensorNr != kInputCount) {
+   if (inDefs->outputTensorNr != kOutputCount) {
+   const uint64_t headCount = q.geometry.maxSizes[1];
+   const uint64_t batchSize = q.geometry.maxSizes[2];
+   const uint64_t splitCount = splitShape.geometry.maxSizes[0];
+   q.geometry.maxSizes[0] == kHeadDim && headCount > 0 &&
+   compressedStorage.geometry.maxSizes[0] >= kBytesPerToken &&
+   compressedGeometry.geometry.maxSizes[0] == 4 &&
+   topkShape.geometry.maxSizes[0] > 0 &&
+   topkShape.geometry.maxSizes[1] == batchSize &&
+   tokenToReq.geometry.maxSizes[0] == batchSize &&
+   blockTable.geometry.maxSizes[0] > 0 &&
+   blockTable.geometry.maxSizes[1] > 0 &&
+   validToken.geometry.maxSizes[0] == batchSize &&
+   seqLens.geometry.maxSizes[0] > 0 &&
+   swaStorage.geometry.maxSizes[0] >= kBytesPerToken &&
+   swaGeometry.geometry.maxSizes[0] == 4 &&
+   swaIndices.geometry.maxSizes[0] > 0 &&
+   swaIndices.geometry.maxSizes[1] == batchSize &&
+   swaLens.geometry.maxSizes[0] == batchSize;
+   partialOutput.geometry.maxSizes[0] == kHeadDim &&
+   partialOutput.geometry.maxSizes[1] == headCount &&
+   partialOutput.geometry.maxSizes[2] == splitCount &&
+   partialOutput.geometry.maxSizes[3] == batchSize &&
+   partialStats.geometry.maxSizes[0] == 2 &&
+   partialStats.geometry.maxSizes[1] == headCount &&
+   partialStats.geometry.maxSizes[2] == splitCount &&
+   partialStats.geometry.maxSizes[3] == batchSize;
+   partialOutput.geometry.maxSizes[0] = kHeadDim;
+   partialOutput.geometry.maxSizes[1] = headCount;
+   partialOutput.geometry.maxSizes[2] = splitCount;
+   partialOutput.geometry.maxSizes[3] = batchSize;
+   partialStats.geometry.maxSizes[0] = 2;
+   partialStats.geometry.maxSizes[1] = headCount;
+   partialStats.geometry.maxSizes[2] = splitCount;
+   partialStats.geometry.maxSizes[3] = batchSize;
+   const auto size = inDefs->inputTensors[input].geometry.maxSizes[0];
+   static_cast<int>(topkShape.geometry.maxSizes[0] - 1));
+   static_cast<int>(blockTable.geometry.maxSizes[0] - 1));
+   static_cast<int>(blockTable.geometry.maxSizes[1] - 1));
+   static_cast<int>(seqLens.geometry.maxSizes[0] - 1));
+   static_cast<int>(swaIndices.geometry.maxSizes[0] - 1));
+   if (inDefs->inputTensorNr != kInputCount) {
+   if (inDefs->outputTensorNr != kOutputCount) {
+   const uint64_t headCount = partialOutput.geometry.maxSizes[1];
+   const uint64_t splitCount = partialOutput.geometry.maxSizes[2];
+   const uint64_t batchSize = partialOutput.geometry.maxSizes[3];
+   partialOutput.geometry.maxSizes[0] == kHeadDim && headCount > 0 &&
+   partialStats.geometry.maxSizes[0] == 2 &&
+   partialStats.geometry.maxSizes[1] == headCount &&
+   partialStats.geometry.maxSizes[2] == splitCount &&
+   partialStats.geometry.maxSizes[3] == batchSize &&
+   sink.geometry.maxSizes[0] >= headCount;
+   if (output.geometry.maxSizes[0] != kHeadDim ||
+   output.geometry.maxSizes[1] < headCount ||
+   output.geometry.maxSizes[2] != batchSize ||
+   combineStats.geometry.maxSizes[0] != headCount ||
+   combineStats.geometry.maxSizes[1] != batchSize) {
+   output.geometry.maxSizes[0] = kHeadDim;
+   output.geometry.maxSizes[1] = headCount;
+   output.geometry.maxSizes[2] = batchSize;
+   combineStats.geometry.maxSizes[0] = headCount;
+   combineStats.geometry.maxSizes[1] = batchSize;
+
+## custom_deepseek_v4_insert_packed_kv_u8_gaudi2
+   if (inDefs->inputTensorNr != kInputCount) {
+   if (inDefs->outputTensorNr != kOutputCount) {
+   const uint64_t numTokens = packed.geometry.maxSizes[1];
+   const uint64_t storageBytes = cacheStorage.geometry.maxSizes[0];
+   cacheGeometry.geometry.maxSizes[0] == 4 &&
+   packed.geometry.maxSizes[0] == kPayloadBytes &&
+   numTokens > 0 && slots.geometry.maxSizes[0] >= numTokens;
+   if (output.geometry.maxSizes[0] != numTokens) {
+   output.geometry.maxSizes[0] = numTokens;
+
+## custom_deepseek_v4_mhc_post_prepare_gaudi2, custom_deepseek_v4_mhc_pre_emit_gaudi2, custom_deepseek_v4_mhc_pre_emit_norm_gaudi2
+   tensor.geometry.maxSizes[0] == dim0;
+   tensor.geometry.maxSizes[0] == dim0 &&
+   tensor.geometry.maxSizes[1] == dim1;
+   tensor.geometry.maxSizes[0] == dim0 &&
+   tensor.geometry.maxSizes[1] == dim1 &&
+   tensor.geometry.maxSizes[2] == dim2;
+   tensor.geometry.maxSizes[0] = dim0;
+   tensor.geometry.maxSizes[1] = dim1;
+   tensor.geometry.maxSizes[0] = dim0;
+   tensor.geometry.maxSizes[1] = dim1;
+   tensor.geometry.maxSizes[2] = dim2;
+   if (inDefs->inputTensorNr != kInputCount) {
+   if (inDefs->outputTensorNr != kOutputCount) {
+   const auto tokenCount = inDefs->inputTensors[0].geometry.maxSizes[1];
+   if (inDefs->inputTensorNr != kInputCount) {
+   if (inDefs->outputTensorNr != kOutputCount) {
+   const auto tokenCount = inDefs->inputTensors[0].geometry.maxSizes[2];
+   if (inDefs->inputTensorNr != kInputCount) {
+   if (inDefs->outputTensorNr != kOutputCount) {
+   const auto tokenCount = inDefs->inputTensors[0].geometry.maxSizes[2];
+
+## custom_deepseek_v4_mxfp4_dequant_fp8_gaudi2
+   tensor.geometry.maxSizes[0] == dim0 &&
+   tensor.geometry.maxSizes[1] == dim1 &&
+   tensor.geometry.maxSizes[2] == dim2;
+   tensor.geometry.maxSizes[0] = dim0;
+   tensor.geometry.maxSizes[1] = dim1;
+   tensor.geometry.maxSizes[2] = dim2;
+   if (inDefs->inputTensorNr != kInputCount) {
+   if (inDefs->outputTensorNr != kOutputCount) {
+   if (ids.geometry.dims != 2 || ids.geometry.maxSizes[0] != kTopK ||
+   ids.geometry.maxSizes[1] != 1 ||
+
+## custom_deepseek_v4_mxfp4_gather_u8_gaudi2
+   tensor.geometry.maxSizes[0] == dim0 &&
+   tensor.geometry.maxSizes[1] == dim1 &&
+   tensor.geometry.maxSizes[2] == dim2;
+   tensor.geometry.maxSizes[0] = dim0;
+   tensor.geometry.maxSizes[1] = dim1;
+   tensor.geometry.maxSizes[2] = dim2;
+   if (inDefs->inputTensorNr != kInputCount) {
+   if (inDefs->outputTensorNr != kOutputCount) {
+   if (ids.geometry.dims != 2 || ids.geometry.maxSizes[0] != kTopK ||
+   ids.geometry.maxSizes[1] != 1 ||
+
+## custom_deepseek_v4_mxfp4_indexed_dequant_normal_bf16_gaudi2, custom_deepseek_v4_mxfp4_indexed_dequant_bf16_gaudi2
+   if (in->inputTensorNr != 3) {
+   return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (in->outputTensorNr != 1) {
+   return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if (in->inputTensors[i].geometry.dataType != types[i]) {
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (output.dataType != DATA_BF16) {
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (ids.dims != 2 || ids.maxSizes[0] != 6 || ids.maxSizes[1] != 1 ||
+   packed.dims != 3 || scale.dims != 3 || packed.maxSizes[0] == 0 ||
+   packed.maxSizes[0] % 256 || packed.maxSizes[1] == 0 ||
+   packed.maxSizes[2] == 0 || packed.maxSizes[0] != scale.maxSizes[0] * 16 ||
+   packed.maxSizes[1] != scale.maxSizes[1] || packed.maxSizes[2] != scale.maxSizes[2]) {
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (output.dims != 3 || output.maxSizes[0] != packed.maxSizes[0] * 2 ||
+   output.maxSizes[1] != packed.maxSizes[1] || output.maxSizes[2] != 6) {
+   output.maxSizes[0] = packed.maxSizes[0] * 2;
+   output.maxSizes[1] = packed.maxSizes[1];
+   output.maxSizes[2] = 6;
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   out->indexSpaceGeometry[0] = packed.maxSizes[0] / 256;
+   out->indexSpaceGeometry[1] = packed.maxSizes[1];
+   map(p, 2, 2, 0, 0, packed.maxSizes[2] - 1);
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v4_mxfp4_indexed_fc1_gaudi2, custom_deepseek_v4_mxfp4_indexed_fc2_gaudi2
+   tensor.geometry.maxSizes[0] == dim0 &&
+   tensor.geometry.maxSizes[1] == dim1;
+   tensor.geometry.maxSizes[0] == dim0 &&
+   tensor.geometry.maxSizes[1] == dim1 &&
+   tensor.geometry.maxSizes[2] == dim2;
+   tensor.geometry.maxSizes[0] = dim0;
+   tensor.geometry.maxSizes[1] = dim1;
+   if (inDefs->inputTensorNr != inputCount) {
+   if (inDefs->outputTensorNr != kOutputCount) {
+
+## custom_deepseek_v41_mxfp4_prepared_dequant_pipe_bf16_gaudi2, custom_deepseek_v41_mxfp4_prepared_dequant_k128n_bf16_gaudi2, custom_deepseek_v41_mxfp4_prepared_dequant_k128_bf16_gaudi2, custom_deepseek_v41_mxfp4_n512_dequant_normal_bf16_gaudi2, custom_deepseek_v41_mxfp4_n512_dequant_bf16_gaudi2, custom_deepseek_v41_mxfp4_k128_dequant_normal_bf16_gaudi2, custom_deepseek_v41_mxfp4_k128_dequant_bf16_gaudi2, custom_deepseek_v41_mxfp4_shared_dequant_normal_bf16_gaudi2, custom_deepseek_v41_mxfp4_shared_dequant_bf16_gaudi2, custom_deepseek_v41_mxfp4_prepared_dequant_normal_bf16_gaudi2, custom_deepseek_v41_mxfp4_prepared_dequant_bf16_gaudi2, custom_deepseek_v4_mxfp4_prepared_gate_normal_bf16_gaudi2, custom_deepseek_v4_mxfp4_prepared_gate_bf16_gaudi2, custom_deepseek_v4_mxfp4_prepared_up_normal_bf16_gaudi2, custom_deepseek_v4_mxfp4_prepared_up_bf16_gaudi2, custom_deepseek_v4_mxfp4_prepared_dequant_normal_bf16_gaudi2, custom_deepseek_v4_mxfp4_prepared_dequant_bf16_gaudi2
+   if (tiled_ && (!v41_ || shared_ || half_ >= 0)) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (legacy_ == 2 && !normal_) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (window_ && !tiled_) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (in->inputTensorNr != inputs) {
+   return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (in->outputTensorNr != 1) {
+   return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if (in->inputTensors[index].geometry.dataType != types[index]) {
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (!v41_ || active.dims != ids.dims || active.maxSizes[0] != ids.maxSizes[0] ||
+   active.maxSizes[1] != ids.maxSizes[1]) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (output.dataType != DATA_BF16) {
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   const bool validSlots = v41_ ? ids.maxSizes[0] > 0 && ids.maxSizes[0] <= 3072 : ids.maxSizes[0] == 6;
+   if (ids.dims != 2 || !validSlots || ids.maxSizes[1] != 1 ||
+   q16.dims != 3 || s16.dims != 3 || q16.maxSizes[0] == 0 ||
+   q16.maxSizes[0] % (v41_ ? 4096 : 16384) || q16.maxSizes[1] == 0 ||
+   q16.maxSizes[1] > (v41_ ? 40 : 32) ||
+   q16.maxSizes[2] == 0 || q16.maxSizes[0] != s16.maxSizes[0] * 8 ||
+   q16.maxSizes[1] != s16.maxSizes[1] || q16.maxSizes[2] != s16.maxSizes[2] ||
+   lookup.dims != 1 || lookup.maxSizes[0] != 128) {
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (v41_ && (half_ >= 0 || q16.maxSizes[0] > 163840 || q16.maxSizes[2] > 384))
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (half_ >= 0 && q16.maxSizes[1] != 16) {
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   unsigned nBlocks = half_ >= 0 ? 8 : q16.maxSizes[1];
+   if (!in->nodeParams.nodeParams || in->nodeParams.nodeParamsSize != 2 * sizeof(int32_t))
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   static_cast<uint64_t>(window[0] + window[1]) > q16.maxSizes[1])
+   return GLUE_INCOMPATIBLE_INPUT_SIZE;
+   if (output.dims != 3 || output.maxSizes[0] != nBlocks * 128 ||
+   output.maxSizes[1] != q16.maxSizes[0] / 32 || output.maxSizes[2] != ids.maxSizes[0]) {
+   output.maxSizes[0] = nBlocks * 128;
+   output.maxSizes[1] = q16.maxSizes[0] / 32;
+   output.maxSizes[2] = ids.maxSizes[0];
+   return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+   out->indexSpaceGeometry[1] = ids.maxSizes[0];
+   if (tiled_) out->indexSpaceGeometry[2] = output.maxSizes[1] / 128;
+   tiled_ ? 4095 : q16.maxSizes[0] - 1);
+   map(qPattern, 2, 1, 0, 0, q16.maxSizes[2] - 1);
+   tiled_ ? 511 : s16.maxSizes[0] - 1);
+   map(sPattern, 2, 1, 0, 0, q16.maxSizes[2] - 1);
+   tiled_ ? 127 : q16.maxSizes[0] / 32 - 1);
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v4_paged_sparse_attn_fp8_gaudi2, custom_deepseek_v4_paged_sparse_attn_local_fp8_gaudi2, custom_deepseek_v4_paged_sparse_attn_sequential_fp8_gaudi2, custom_deepseek_v4_paged_sparse_attn_pair_sequential_fp8_gaudi2, custom_deepseek_v4_qnorm_paged_sparse_attn_seq_fp8_gaudi2, custom_deepseek_v4_paged_swa_attn_fp8_gaudi2, custom_deepseek_v4_native_paged_sparse_attn_fp8_gaudi2, custom_deepseek_v4_native_paged_swa_attn_fp8_gaudi2
+   if (inDefs->inputTensorNr != kInputCount) {
+   if (inDefs->outputTensorNr != kOutputCount) {
+   const uint64_t queryHeadCount = q.geometry.maxSizes[1];
+   const uint64_t outputHeadCount = output.geometry.maxSizes[1];
+   const uint64_t batchSize = q.geometry.maxSizes[2];
+   const uint64_t topkWidth = topkIndices.geometry.maxSizes[0];
+   const uint64_t swaWidth = swaIndices.geometry.maxSizes[0];
+   q.geometry.maxSizes[0] == kHeadDim && headCount > 0 &&
+   compressedStorage.geometry.maxSizes[0] >= kBytesPerToken &&
+   compressedGeometry.geometry.maxSizes[0] == 4 &&
+   topkWidth > 0 && topkIndices.geometry.maxSizes[1] == batchSize &&
+   swaStorage.geometry.maxSizes[0] >= kBytesPerToken &&
+   swaGeometry.geometry.maxSizes[0] == 4 && swaWidth > 0 &&
+   swaIndices.geometry.maxSizes[1] == batchSize &&
+   swaLens.geometry.maxSizes[0] == batchSize &&
+   sink.geometry.maxSizes[0] >= headCount &&
+   output.geometry.maxSizes[0] == kHeadDim &&
+   output.geometry.maxSizes[1] == outputHeadCount &&
+   output.geometry.maxSizes[2] == batchSize;
+   inDefs->inputTensors[blockTableIndex].geometry.maxSizes[0] > 0 &&
+   inDefs->inputTensors[blockTableIndex].geometry.maxSizes[1] > 0 &&
+   inDefs->inputTensors[validTokenIndex].geometry.maxSizes[0] ==
+   .geometry.maxSizes[0] == batchSize;
+   inDefs->inputTensors[seqLensIndex].geometry.maxSizes[0] > 0;
+   inDefs->inputTensors[4].geometry.maxSizes[0] == batchSize;
+   inDefs->inputTensors[1].geometry.maxSizes[0] >= batchSize &&
+   inDefs->inputTensors[2].geometry.maxSizes[0] == 64 &&
+   inDefs->inputTensors[2].geometry.maxSizes[1] > 0;
+   if (scoreDebug.geometry.dims != 2 ||
+   scoreDebug.geometry.maxSizes[0] != headCount ||
+   scoreDebug.geometry.maxSizes[1] != batchSize) {
+   scoreDebug.geometry.maxSizes[0] = headCount;
+   scoreDebug.geometry.maxSizes[1] = batchSize;
+   inDefs->inputTensors[2].geometry.maxSizes[1];
+   inDefs->inputTensors[storageInput].geometry.maxSizes[0];
+   inDefs->inputTensors[indexInput].geometry.maxSizes[0];
+   inDefs->inputTensors[blockTableIndex].geometry.maxSizes[0];
+   inDefs->inputTensors[blockTableIndex].geometry.maxSizes[1];
+   inDefs->inputTensors[seqLensIndex].geometry.maxSizes[0];
+
+## custom_deepseek_v4_hybrid_qnorm_rope_kv_pack_bf16_gaudi2, custom_deepseek_v4_qnorm_rope_kv_pack_bf16_gaudi2
+   if (inDefs->inputTensorNr != kInputCount) {
+   if (inDefs->outputTensorNr != kOutputCount) {
+   const uint64_t numTokens = q.geometry.maxSizes[2];
+   const uint64_t numHeads = q.geometry.maxSizes[1];
+   const uint64_t storageBytes = cacheStorage.geometry.maxSizes[0];
+   q.geometry.maxSizes[0] == kHeadDim &&
+   kv.geometry.maxSizes[0] == kHeadDim &&
+   kv.geometry.maxSizes[1] >= numTokens &&
+   cacheGeometry.geometry.maxSizes[0] == 4 &&
+   slots.geometry.maxSizes[0] >= numTokens &&
+   positions.geometry.maxSizes[0] >= numTokens &&
+   cosSinCache.geometry.maxSizes[0] == kRopeDim &&
+   cosSinCache.geometry.maxSizes[1] > 0;
+   mutationToken.geometry.maxSizes[0] == numTokens;
+   mutationToken.geometry.maxSizes[0] = numTokens;
+   static_cast<int>(cosSinCache.geometry.maxSizes[1] - 1));
+
+## custom_deepseek_v4_save_compress_norm_c4_f32_ordered_gaudi2, custom_deepseek_v4_save_compress_norm_c4_bf16_gaudi2, custom_deepseek_v4_save_compress_norm_c4_mixed_gaudi2, custom_deepseek_v4_save_compress_norm_c4_f32_gaudi2
+   if (inDefs->inputTensorNr != kInputCount) {
+   if (inDefs->outputTensorNr != kOutputCount) {
+   const uint64_t storageBytes = storage.geometry.maxSizes[0];
+   const uint64_t stateWidth = kv.geometry.maxSizes[0];
+   const uint64_t headDim = rmsWeight.geometry.maxSizes[0];
+   const uint64_t compressRatio = ape.geometry.maxSizes[1];
+   const uint64_t kvTokens = kv.geometry.maxSizes[1];
+   const uint64_t numTokens = slotMapping.geometry.maxSizes[0];
+   const uint64_t numRequests = blockTable.geometry.maxSizes[1];
+   const uint64_t tableWidth = blockTable.geometry.maxSizes[0];
+   storageBytes > 0 && stateGeometry.geometry.maxSizes[0] == 5 &&
+   cacheGeometry.geometry.maxSizes[0] == 4 &&
+   score.geometry.maxSizes[0] == stateWidth &&
+   score.geometry.maxSizes[1] >= numTokens &&
+   ape.geometry.maxSizes[0] == stateWidth &&
+   positions.geometry.maxSizes[0] >= numTokens &&
+   kvSlotMapping.geometry.maxSizes[0] >= numTokens &&
+   tokenToReq.geometry.maxSizes[0] >= numTokens &&
+   rmsWeight.geometry.maxSizes[0] == headDim &&
+   rmsEps.geometry.maxSizes[0] == 1 &&
+   cosSinCache.geometry.maxSizes[0] == 64 &&
+   cosSinCache.geometry.maxSizes[1] > 0 &&
+   (!ordered || completionInput->geometry.maxSizes[0] >= numTokens);
+   const bool outputMatches = mutationToken.geometry.maxSizes[0] == numTokens;
+   mutationToken.geometry.maxSizes[0] = numTokens;
+   static_cast<int>(cosSinCache.geometry.maxSizes[1] - 1));
+
+## custom_deepseek_v4_save_partial_states_f32_gaudi2
+   if (inDefs->inputTensorNr != kInputCount) {
+   if (inDefs->outputTensorNr != kOutputCount) {
+   const uint64_t storageElements = stateStorage.geometry.maxSizes[0];
+   const uint64_t stateWidth = kv.geometry.maxSizes[0];
+   const uint64_t kvTokens = kv.geometry.maxSizes[1];
+   const uint64_t numTokens = slotMapping.geometry.maxSizes[0];
+   const uint64_t compressRatio = ape.geometry.maxSizes[1];
+   storageElements > 0 && stateGeometry.geometry.maxSizes[0] == 5 &&
+   score.geometry.maxSizes[0] == stateWidth &&
+   score.geometry.maxSizes[1] >= numTokens &&
+   ape.geometry.maxSizes[0] == stateWidth &&
+   positions.geometry.maxSizes[0] >= numTokens;
+   completion.geometry.maxSizes[0] == chunks &&
+   completion.geometry.maxSizes[1] == numTokens;
+   completion.geometry.maxSizes[0] = chunks;
+   completion.geometry.maxSizes[1] = numTokens;
+
+## custom_deepseek_v4_sinkhorn4_gaudi2
+   if (in->inputTensorNr != 1) {
+   return GLUE_INCOMPATIBLE_INPUT_COUNT;
+   if (in->outputTensorNr != 1) {
+   return GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+   if (tensor.geometry.dataType != DATA_F32) {
+   return GLUE_INCOMPATIBLE_DATA_TYPE;
+   if (tensor.geometry.dims != 2 || tensor.geometry.maxSizes[1] != 1 ||
+   tensor.geometry.maxSizes[0] < 16 || tensor.geometry.maxSizes[0] > 8192 * 16 ||
+   tensor.geometry.maxSizes[0] % 16 != 0 ||
+   tensor.geometry.maxSizes[0] != in->inputTensors[0].geometry.maxSizes[0]) {
+   out->indexSpaceGeometry[0] = (in->inputTensors[0].geometry.maxSizes[0] + 63) / 64;
+   if (capacity < out->kernel.elfSize) return GLUE_INSUFFICIENT_ELF_BUFFER;
+   return GLUE_SUCCESS;
+
+## custom_deepseek_v41_sparse_attn_head_pair_bf16_gaudi2, custom_deepseek_v41_sparse_attn_pair_exp_bf16_gaudi2, custom_deepseek_v41_sparse_attn_packed_exp_bf16_gaudi2, custom_deepseek_v4_sparse_attn_bf16_lengths_gaudi2, custom_deepseek_v4_sparse_attn_bf16_gaudi2
+   if (inDefs->inputTensorNr != inputCount) {
+   if (inDefs->outputTensorNr != kOutputCount) {
+   const uint64_t headCount = q.geometry.maxSizes[1];
+   const uint64_t batchSize = q.geometry.maxSizes[2];
+   const uint64_t sequenceLength = kv.geometry.maxSizes[1];
+   const uint64_t topkWidth = indices.geometry.maxSizes[0];
+   q.geometry.maxSizes[0] == kHeadDim &&
+   kv.geometry.maxSizes[0] == kHeadDim && sequenceLength > 0 &&
+   topkWidth > 0 && indices.geometry.maxSizes[1] == batchSize &&
+   sink.geometry.maxSizes[0] == headCount &&
+   scale.geometry.maxSizes[0] == 1 &&
+   topkLengths->geometry.maxSizes[0] == batchSize);
+   output.geometry.maxSizes[0] == kHeadDim &&
+   output.geometry.maxSizes[1] == headCount &&
+   output.geometry.maxSizes[2] == batchSize &&
+   maxLogits.geometry.maxSizes[0] == headCount &&
+   maxLogits.geometry.maxSizes[1] == batchSize &&
+   softmaxLse.geometry.maxSizes[0] == headCount &&
+   softmaxLse.geometry.maxSizes[1] == batchSize;
+   output.geometry.maxSizes[0] = kHeadDim;
+   output.geometry.maxSizes[1] = headCount;
+   output.geometry.maxSizes[2] = batchSize;
+   maxLogits.geometry.maxSizes[0] = headCount;
+   maxLogits.geometry.maxSizes[1] = batchSize;
+   softmaxLse.geometry.maxSizes[0] = headCount;
+   softmaxLse.geometry.maxSizes[1] = batchSize;
+
+## custom_deepseek_v4_topk_softplus_sqrt_gaudi2
+   tensor.geometry.maxSizes[0] == dim0;
+   tensor.geometry.maxSizes[0] == dim0 &&
+   tensor.geometry.maxSizes[1] == dim1;
+   tensor.geometry.maxSizes[0] == dim0 &&
+   tensor.geometry.maxSizes[1] == dim1 &&
+   tensor.geometry.maxSizes[2] == dim2;
+   tensor.geometry.maxSizes[0] = 1;
+   tensor.geometry.maxSizes[1] = kTopK;
+   tensor.geometry.maxSizes[2] = tokens;
+   if (inDefs->inputTensorNr != kInputCount) {
+   if (inDefs->outputTensorNr != kOutputCount) {
+   inDefs->inputTensors[0].geometry.maxSizes[1];
+   auxiliary.geometry.maxSizes[0] = scoreLut.size();
+
+## custom_deepseek_v4_, custom_deepseek_v41_, custom_deepseek_v41_control_batch4_f32_gaudi2, custom_deepseek_v41_control_prefetch_f32_gaudi2
+
+# 72 of 72 carried a GUID in their header

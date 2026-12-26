@@ -1,0 +1,118 @@
+{
+ "graphs": [
+  {
+   "group": 0,
+   "name": "poc_add",
+   "nodes": [
+    {
+     "blocking_nodes": [],
+     "graph_index": 0,
+     "guid": "add_fwd_f32",
+     "id": 1,
+     "input_layouts": [],
+     "input_tensors": [
+      "a",
+      "b"
+     ],
+     "name": "/add_fwd_f32/1",
+     "output_layouts": [],
+     "output_tensors": [
+      "c"
+     ],
+     "params": []
+    }
+   ],
+   "tensors": [
+    {
+     "allow_permutation": false,
+     "dtype": "float32",
+     "external": false,
+     "graph_index": 0,
+     "is_const": false,
+     "max_shape": [
+      4,
+      4
+     ],
+     "min_shape": [
+      4,
+      4
+     ],
+     "name": "a",
+     "permutation": [],
+     "persistent": true,
+     "rmw_section": false,
+     "strides": [
+      4,
+      16,
+      64
+     ],
+     "type": "DATA_TENSOR",
+     "user_mem_offset": 0,
+     "user_mem_section_index": [
+      4
+     ]
+    },
+    {
+     "allow_permutation": false,
+     "dtype": "float32",
+     "external": false,
+     "graph_index": 0,
+     "is_const": false,
+     "max_shape": [
+      4,
+      4
+     ],
+     "min_shape": [
+      4,
+      4
+     ],
+     "name": "b",
+     "permutation": [],
+     "persistent": true,
+     "rmw_section": false,
+     "strides": [
+      4,
+      16,
+      64
+     ],
+     "type": "DATA_TENSOR",
+     "user_mem_offset": 0,
+     "user_mem_section_index": [
+      5
+     ]
+    },
+    {
+     "allow_permutation": false,
+     "dtype": "float32",
+     "external": false,
+     "graph_index": 0,
+     "is_const": false,
+     "max_shape": [
+      4,
+      4
+     ],
+     "min_shape": [
+      4,
+      4
+     ],
+     "name": "c",
+     "permutation": [],
+     "persistent": true,
+     "rmw_section": false,
+     "strides": [
+      4,
+      16,
+      64
+     ],
+     "type": "DATA_TENSOR",
+     "user_mem_offset": 0,
+     "user_mem_section_index": [
+      6
+     ]
+    }
+   ]
+  }
+ ],
+ "name": "poc",
+ "version": 4
+}

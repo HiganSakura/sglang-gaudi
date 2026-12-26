@@ -60,6 +60,12 @@ class Attention(VisionAttention):
             use_data_parallel=True,
             customized_position_embedding_applier=apply_vision_rotary,
         )
+        # The checkpoint's ViT carries a bias on every block's attention output projection (`attn.wo.bias`), and this
+        # port's `VisionAttention` builds a `RowParallelLinear` without one.  Dropping 32 of them cost the tower its
+        # grounding: the image still produced prompt tokens, but the completion ignored the picture
+        # (SERVING_PERFORMANCE.md 588).  The bias lives here, applied after the projection, so the shared attention code
+        # stays untouched.
+        self.out_bias = nn.Parameter(torch.zeros(args.vision_dim))
 
     def forward(
         self,
@@ -68,7 +74,7 @@ class Attention(VisionAttention):
         sin: torch.Tensor,
         metadata: VisionAttentionMetadata,
     ) -> torch.Tensor:
-        return (
+        projected = (
             super()
             .forward(
                 x,
@@ -77,6 +83,7 @@ class Attention(VisionAttention):
             )
             .squeeze(0)
         )
+        return projected + self.out_bias
 
 
 class MLP(nn.Module):

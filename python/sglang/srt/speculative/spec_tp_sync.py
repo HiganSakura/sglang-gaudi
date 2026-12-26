@@ -115,7 +115,27 @@ class SpecTpSync:
 
     def sync(self, site: SpecTpSyncSite, values: torch.Tensor) -> torch.Tensor:
         if site in self._sites:
-            self._tp_group.broadcast(values, src=0)
+            if values.device.type == "cpu":
+                # A CPU tensor cannot be broadcast on the device group: its
+                # backend belongs to the accelerator, so torch.distributed raises
+                # "No backend type associated with device type cpu".  The caller
+                # (dspark_worker_v2's _forward_prefill) passes next_token_ids,
+                # which are CPU-resident by construction, so use the group's CPU
+                # (gloo) group - the same one available_memory_gb below already
+                # reduces over.
+                cpu_group = getattr(self._tp_group, "cpu_group", None)
+                if cpu_group is not None:
+                    # cpu_group is a raw torch ProcessGroup, not the coordinator
+                    # wrapper, so it takes torch.distributed.broadcast's own
+                    # signature - src is the global rank and the group is passed
+                    # explicitly, exactly as the wrapper does for device_group.
+                    torch.distributed.broadcast(
+                        values, src=self._tp_group.ranks[0], group=cpu_group
+                    )
+                else:
+                    self._tp_group.broadcast(values, src=0)
+            else:
+                self._tp_group.broadcast(values, src=0)
         return values
 
     def available_memory_gb(self, site: SpecTpSyncSite, device, gpu_id, *, group):

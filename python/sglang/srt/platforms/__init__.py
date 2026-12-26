@@ -21,6 +21,7 @@ from sglang.srt.environ import envs
 from sglang.srt.platforms.cpu import CpuSRTPlatform
 from sglang.srt.platforms.cuda import CudaSRTPlatform
 from sglang.srt.platforms.interface import SRTPlatform
+from sglang.srt.platforms.hpu import HPUSRTPlatform, hpu_is_available
 from sglang.srt.platforms.npu import NPUSRTPlatform
 from sglang.srt.platforms.rocm import RocmSRTPlatform
 from sglang.srt.platforms.xpu import XpuSRTPlatform
@@ -47,8 +48,12 @@ def _is_npu_available() -> bool:
     return hasattr(torch, "npu") and torch.npu.is_available()
 
 
+def _is_hpu_available() -> bool:
+    return hpu_is_available()
+
+
 def _is_xpu_available() -> bool:
-    return torch.xpu.is_available()
+    return hasattr(torch, "xpu") and torch.xpu.is_available()
 
 
 def _resolve_platform() -> SRTPlatform:
@@ -135,6 +140,9 @@ def _resolve_platform() -> SRTPlatform:
         if _is_npu_available():
             logger.debug("No platform plugin detected. Using NPU SRTPlatform defaults.")
             return NPUSRTPlatform()
+        if _is_hpu_available():
+            logger.debug("No platform plugin detected. Using HPU SRTPlatform defaults.")
+            return HPUSRTPlatform()
         if _is_rocm_available():
             logger.debug(
                 "No platform plugin detected. Using ROCm SRTPlatform defaults."

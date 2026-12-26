@@ -31,8 +31,12 @@ def _fill_padded_rows_kernel(
 
 def _can_fuse_padded_region(x: torch.Tensor) -> bool:
     # The fused kernel uses one program per row and assumes a row-major 2D
-    # tensor (columns contiguous); fall back to eager for anything else.
-    return x.dim() == 2 and x.stride(1) == 1
+    # tensor (columns contiguous); fall back to eager for anything else.  It is
+    # also a Triton kernel, so it needs a Triton-capable device: on Gaudi
+    # (device type ``"hpu"``) ``triton.runtime.driver`` has no active driver and
+    # the launch raises "0 active drivers", so the eager boolean-mask path in
+    # the callers is the only correct choice there.
+    return x.dim() == 2 and x.stride(1) == 1 and x.device.type != "hpu"
 
 
 def _fill_padded_rows(

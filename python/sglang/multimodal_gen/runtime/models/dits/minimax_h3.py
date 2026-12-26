@@ -68,6 +68,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
     LinearBase,
     MergedColumnParallelLinear,
+    ReplicatedLinear,
     RowParallelLinear,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
@@ -93,6 +94,7 @@ from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
     native_adaln_weight_files,
 )
+from sglang.multimodal_gen.runtime.models.dits.minimax_h3_aot import MiniMaxH3AotBlocks
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_vdn_attention import (
     MiniMaxH3VDNHybridAttention,
 )
@@ -365,6 +367,40 @@ def _copy_grouped_qkv_tp_shard(
     for index in range(3):
         target[index].copy_(grouped[:, index])
     return True
+
+
+def _tp_padded(size: int, tp_size: int) -> int:
+    """``size`` rounded up to a multiple of ``tp_size``: the width a dimension that does not split evenly is
+    zero-padded to (56 heads and the 14336-wide MLP at TP6). Every rank then holds an equal shard and the busiest
+    rank does what an uneven split's busiest rank would; the padding is zero weights, adding exact zeros."""
+    return -(-size // tp_size) * tp_size
+
+
+def _pad_rows(weight: torch.Tensor, rows: int) -> torch.Tensor:
+    if weight.shape[0] > rows:
+        raise ValueError(f"cannot pad {tuple(weight.shape)} down to {rows} rows")
+    if weight.shape[0] == rows:
+        return weight
+    padding = weight.new_zeros((rows - weight.shape[0], *weight.shape[1:]))
+    return torch.cat((weight, padding))
+
+
+def _install_weight_transform(
+    param: torch.Tensor, transform: Callable[[torch.Tensor], torch.Tensor]
+) -> None:
+    """Apply ``transform`` to the checkpoint tensor before ``param``'s own loader shards it."""
+    base_loader = (
+        param._weight_loader if hasattr(param, "_weight_loader") else param.weight_loader
+    )
+
+    def _weight_loader(p: torch.Tensor, loaded_weight: torch.Tensor, *args) -> None:
+        base_loader(p, transform(loaded_weight), *args)
+
+    if hasattr(param, "_weight_loader"):
+        param._weight_loader = _weight_loader
+    else:
+        param.weight_loader = _weight_loader
+    param.rank_local_weight_transform = transform
 
 
 def _norm(size: int, *, eps: float, dtype: torch.dtype = _BF16_DTYPE) -> nn.RMSNorm:
@@ -791,12 +827,9 @@ class MiniMaxH3Attention(nn.Module):
         super().__init__()
         self.bcg_breakpoint = bcg_breakpoint
         self.tp_size = get_tp_world_size()
-        if arch.num_attention_heads % self.tp_size:
-            raise ValueError(
-                "MiniMax H3 attention heads must be divisible by TP size: "
-                f"{arch.num_attention_heads} % {self.tp_size} != 0"
-            )
-        self.total_num_heads = arch.num_attention_heads
+        # Heads that do not split evenly are padded with zero heads (_tp_padded).
+        self.total_num_heads = _tp_padded(arch.num_attention_heads, self.tp_size)
+        self.padded_heads = self.total_num_heads - arch.num_attention_heads
         self.num_heads = self.total_num_heads // self.tp_size
         self.head_dim = arch.attention_head_dim
         self.inner_dim = self.total_num_heads * self.head_dim
@@ -835,6 +868,14 @@ class MiniMaxH3Attention(nn.Module):
         checkpoint_qkv_is_native = (
             checkpoint_qkv_is_native or arch.checkpoint_uses_diffusers_layout
         )
+        if self.padded_heads and (
+            skip_grouped_reorder or checkpoint_qkv_is_native or quant_config is not None
+        ):
+            raise ValueError(
+                f"MiniMax H3 at TP{self.tp_size} pads {arch.num_attention_heads} heads to "
+                f"{self.total_num_heads}; that is implemented for the official BF16 checkpoint "
+                "(grouped QKV, unquantized) only"
+            )
         if not skip_grouped_reorder and not checkpoint_qkv_is_native:
             self._install_qkv_weight_loader(arch)
         self.q_norm = _norm(arch.attention_head_dim, eps=arch.qk_norm_eps)
@@ -861,9 +902,17 @@ class MiniMaxH3Attention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.out_proj",
         )
+        if self.padded_heads:
+            # The padding heads' input columns: zero.
+            _install_weight_transform(
+                self.out_proj.weight,
+                lambda w: _pad_rows(w.transpose(0, 1), self.inner_dim).transpose(0, 1).contiguous(),
+            )
         # VSA compression gate; stays bf16 and unquantized (zero gate == pure sparse).
         self.to_gate_compress: ColumnParallelLinear | None = None
         if arch.has_gate_compress and prefix.startswith("blocks."):
+            if self.padded_heads:
+                raise ValueError("MiniMax H3 VSA gates do not implement padded heads")
             self.to_gate_compress = ColumnParallelLinear(
                 arch.hidden_size,
                 self.inner_dim,
@@ -930,6 +979,24 @@ class MiniMaxH3Attention(nn.Module):
             # [num_query_groups, q_per_group + k + v] before splitting.
             # MiniMax H3 uses MHA, so checkpoint rows are per-head [q, k, v],
             # while SGLang stores [q_all, k_all, v_all].
+            if self.padded_heads:
+                # Zero heads appended as whole [q, k, v] groups.
+                loaded_weight = _pad_rows(
+                    loaded_weight, 3 * self.total_num_heads * arch.attention_head_dim
+                )
+                if not _copy_grouped_qkv_tp_shard(
+                    param,
+                    loaded_weight,
+                    num_query_groups=self.total_num_heads,
+                    head_dim=arch.attention_head_dim,
+                    tp_rank=self.qkv_proj.tp_rank,
+                    tp_size=self.tp_size,
+                ):
+                    raise ValueError(
+                        f"MiniMax H3 padded-head QKV {tuple(loaded_weight.shape)} does not load into "
+                        f"{tuple(param.shape)} {param.dtype}"
+                    )
+                return
             if _copy_grouped_qkv_tp_shard(
                 param,
                 loaded_weight,
@@ -1206,9 +1273,16 @@ class MiniMaxH3MLP(nn.Module):
         super().__init__()
         # As with qkv, gate and up are two independently sharded logical
         # matrices even though the checkpoint stores them fused.
+        tp_size = get_tp_world_size()
+        # A width that does not split evenly is padded with zero columns (_tp_padded).
+        ffn = _tp_padded(arch.ffn_hidden_size, tp_size)
+        if ffn != arch.ffn_hidden_size and quant_config is not None:
+            raise ValueError(
+                f"MiniMax H3 at TP{tp_size} pads the MLP to {ffn}; that is implemented unquantized only"
+            )
         self.fc1 = MergedColumnParallelLinear(
             arch.hidden_size,
-            [arch.ffn_hidden_size] * 2,
+            [ffn] * 2,
             bias=False,
             gather_output=False,
             params_dtype=_BF16_DTYPE,
@@ -1218,7 +1292,7 @@ class MiniMaxH3MLP(nn.Module):
         # Chunk the fused fc1 output as [gate, up], then compute
         # silu(gate) * up.
         self.fc2 = RowParallelLinear(
-            arch.ffn_hidden_size,
+            ffn,
             arch.hidden_size,
             bias=False,
             input_is_parallel=True,
@@ -1226,6 +1300,16 @@ class MiniMaxH3MLP(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.fc2",
         )
+        if ffn != arch.ffn_hidden_size:
+            # fc1 is [gate | up] in the checkpoint: each half gets its zero rows.
+            _install_weight_transform(
+                self.fc1.weight,
+                lambda w: torch.cat([_pad_rows(half, ffn) for half in w.chunk(2)]),
+            )
+            _install_weight_transform(
+                self.fc2.weight,
+                lambda w: _pad_rows(w.transpose(0, 1), ffn).transpose(0, 1).contiguous(),
+            )
         self.reuse_fc1_activation = quant_config is None or (
             quant_config.get_name() == "gguf"
         )
@@ -1571,11 +1655,14 @@ class MiniMaxH3FinalLayer(nn.Module):
             quant_config=None,
             prefix=f"{prefix}.video_out",
         )
-        self.audio_out = ColumnParallelLinear(
+        # 32 audio channels do not split 6 ways: then every rank computes them all (a 5376 x 32 head).
+        self.audio_out_replicated = arch.audio_latents_dim % get_tp_world_size() != 0
+        audio_linear = ReplicatedLinear if self.audio_out_replicated else ColumnParallelLinear
+        self.audio_out = audio_linear(
             arch.hidden_size,
             arch.audio_latents_dim,
             bias=True,
-            gather_output=False,
+            **({} if self.audio_out_replicated else {"gather_output": False}),
             params_dtype=_FP32_DTYPE,
             quant_config=None,
             prefix=f"{prefix}.audio_out",
@@ -1607,6 +1694,8 @@ class MiniMaxH3FinalLayer(nn.Module):
                 key = f"{name}.{suffix}"
                 if steps == 0 or heads[key].shape != shape:
                     raise ValueError(f"MiniMax-H3 PDD {key} must have shape {shape}")
+                if name == "audio_out" and self.audio_out_replicated:
+                    continue
                 width = projection.output_size_per_partition
                 heads[key] = heads[key].narrow(1, projection.tp_rank * width, width)
         self._pdd_heads = heads
@@ -1711,6 +1800,8 @@ def _reject_adaln_lora(names: list[str]) -> None:
 
 
 class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin):
+    # Spectrum records BF16 block outputs: kept as they come, half the F32 default's memory.
+    _spectrum_history_dtype = torch.bfloat16
     _aliases = [
         "MiniMaxH3Transformer3DModel",
         "MiniMaxH3PrunedTransformer3DModel",
@@ -1902,15 +1993,14 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             raise ValueError("attention_head_dim must be positive.")
         if arch.ffn_hidden_size <= 0:
             raise ValueError("ffn_hidden_size must be positive.")
+        # Attention heads and the MLP width are zero-padded to a multiple of the TP size (_tp_padded); the audio
+        # output head is replicated when its width does not split (MiniMaxH3FinalLayer).
         for name, value in (
-            ("num_attention_heads", arch.num_attention_heads),
             ("hidden_size", arch.hidden_size),
-            ("ffn_hidden_size", arch.ffn_hidden_size),
             ("time_embed_hidden_size", arch.time_embed_hidden_size),
             ("adaln_out_features", arch.adaln_out_features),
             ("final_adaln_out_features", arch.final_adaln_out_features),
             ("video_patch_output_dim", arch.latents_dim * math.prod(arch.patch_size)),
-            ("audio_patch_output_dim", arch.audio_latents_dim),
         ):
             if value % tp_size:
                 raise ValueError(
@@ -1929,7 +2019,7 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             raise ValueError("MiniMax H3 Ulysses size must be positive.")
         if ring_size <= 0:
             raise ValueError("MiniMax H3 ring size must be positive.")
-        local_heads = arch.num_attention_heads // tp_size
+        local_heads = _tp_padded(arch.num_attention_heads, tp_size) // tp_size
         if local_heads % ulysses_size:
             raise ValueError(
                 f"MiniMax H3 TP-local heads {local_heads} must be divisible by "
@@ -2110,6 +2200,11 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             if self._adaln_precomputed
             else None
         )
+        aot_dir = envs.SGLANG_DIFFUSION_HPU_H3_AOT_DIR
+        if aot_dir is not None and self._adaln_precomputed:
+            raise ValueError("MiniMax H3 AOT blocks project AdaLN in each block; drop the AdaLN cache")
+        # Gaudi: the block stack from card-free AOT recipes, bound at the first forward.
+        self.aot_blocks = None if aot_dir is None else MiniMaxH3AotBlocks(aot_dir)
         # Component overrides disappear when the loader context exits. Preserve
         # only that selection; process-wide overrides are resolved at first use.
         self._component_attention_backend_override = (
@@ -2153,6 +2248,42 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             )
         return True
 
+    def release_spectrum_history(self) -> None:
+        super().release_spectrum_history()
+        self._h3_spectrum_last_audio = None
+        self._h3_spectrum_last_video = None
+
+    def _h3_first_denoise_step(self) -> bool:
+        """Whether this forward is a request's first denoise step (the AOT blocks re-seed their softmax shift)."""
+        try:
+            context = get_forward_context()
+        except AssertionError:
+            return True
+        return context.current_timestep == 0
+
+    def _h3_sparse_attention_now(self) -> bool:
+        """Whether this forward attends block-sparse: the request asked for it and the step is past its dense ones."""
+        try:
+            context = get_forward_context()
+        except AssertionError:
+            return False
+        batch = context.forward_batch
+        dense_steps = None if batch is None else batch.sparse_attention_dense_steps
+        if dense_steps is None and batch is not None:
+            from sglang.multimodal_gen.runtime.server_args import get_global_server_args
+
+            dense_steps = get_global_server_args().minimax_h3_sparse_dense_steps
+        if dense_steps is None:
+            return False
+        if self.aot_blocks is None:
+            raise RuntimeError("MiniMax-H3 sparse attention runs in the AOT blocks only")
+        return context.current_timestep >= dense_steps
+
+    def _h3_spectrum_history_device(self, hidden: torch.Tensor) -> torch.device:
+        if is_layerwise_offloaded_module(self):
+            return torch.device("cpu")
+        return hidden.device
+
     def _h3_spectrum_record_targets(
         self,
         hidden: torch.Tensor,
@@ -2171,10 +2302,13 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             return
         local, _, _ = sliced
         n_audio = audio_stop - audio_start
-        cpu_local = local.detach().to(device="cpu", dtype=local.dtype)
-        self._h3_spectrum_last_audio = cpu_local[:n_audio].contiguous()
-        self._h3_spectrum_last_video = cpu_local[n_audio:].contiguous()
-        self.spectrum_record_features(cpu_local)
+        # The history lives with the DiT: on the device for a resident one, on the host for a streamed one
+        # (layerwise offload keeps device memory for the blocks). Copied: `hidden` may be a buffer the next forward
+        # overwrites (the AOT blocks).
+        local = local.detach().to(self._h3_spectrum_history_device(local))
+        self._h3_spectrum_last_audio = local[:n_audio].clone()
+        self._h3_spectrum_last_video = local[n_audio:].clone()
+        self.spectrum_record_features(local)
 
     def _h3_spectrum_predict_targets(
         self,
@@ -2194,7 +2328,7 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             return hidden
         local, local_start, local_stop = sliced
         predicted = self.spectrum_predict_features(
-            local.detach().to(device="cpu", dtype=local.dtype)
+            local.detach().to(self._h3_spectrum_history_device(local))
         )
         predicted = blend_h3_spectrum_prediction(
             predicted,
@@ -2546,6 +2680,46 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         t_emb = self._time_embedding(unique_timesteps)
         return embeddings, t_emb
 
+    def _aot_block_stack(
+        self,
+        hidden: torch.Tensor,
+        *,
+        adaln_input: torch.Tensor,
+        combined_indices: torch.Tensor,
+        rope_cache: tuple[torch.Tensor, torch.Tensor],
+        cu_seqlens_host: tuple[int, ...],
+        unsupported: dict[str, bool],
+        sparse: bool,
+        first_step: bool,
+    ) -> torch.Tensor:
+        """The 50 blocks from the AOT recipes: one live sequence, then padding."""
+        refused = [name for name, present in unsupported.items() if present]
+        if envs.SGLANG_CACHE_DIT_ENABLED or is_layerwise_offloaded_module(self):
+            refused.append("Cache-DiT or layerwise offload")
+        if refused:
+            raise RuntimeError(f"MiniMax H3 AOT blocks do not implement {', '.join(refused)}")
+        rows = hidden.shape[0]
+        if (
+            cu_seqlens_host[0] != 0
+            or cu_seqlens_host[-1] != rows
+            or len(cu_seqlens_host) not in (2, 3)
+        ):
+            raise RuntimeError(
+                "MiniMax H3 AOT blocks take one packed sequence then padding, "
+                f"got cu_seqlens {cu_seqlens_host} over {rows} rows"
+            )
+        return self.aot_blocks.forward(
+            self.blocks,
+            self.arch,
+            hidden=hidden,
+            adaln_input=adaln_input,
+            combined_indices=combined_indices,
+            rope_cache=rope_cache[0],
+            live_rows=cu_seqlens_host[1],
+            sparse=sparse,
+            first_step=first_step,
+        )
+
     def forward(self, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
         """Packed inference forward.
 
@@ -2753,7 +2927,27 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         # Skip-step forecasts still run embed + final_layer. Do not touch
         # per-block AdaLN or the 50-layer stack — that is what lets Spectrum
         # coexist with DiT layerwise offload.
-        if run_transformer_blocks:
+        if run_transformer_blocks and self.aot_blocks is not None:
+            hidden = self._aot_block_stack(
+                hidden,
+                adaln_input=adaln_input,
+                combined_indices=block_combined,
+                rope_cache=rope_cache,
+                cu_seqlens_host=cu_seqlens_host,
+                unsupported={
+                    "sequence parallelism": sp_ws > 1,
+                    "a sparse attention mask": subblock_sparse_query_block_mask is not None,
+                },
+                sparse=self._h3_sparse_attention_now(),
+                first_step=self._h3_first_denoise_step(),
+            )
+            if spectrum_on:
+                # The AOT result is a view of the program's buffer: recorded (copied) before the next forward
+                # overwrites it.
+                self._h3_spectrum_record_targets(
+                    hidden, audio_pos, infer_out_pos, row_start, row_stop
+                )
+        elif run_transformer_blocks:
             if self.adaln_cache is not None:
                 # prepare_adaln_plans resolved the slot on the host; the device
                 # lookup remains for callers that drive forward() directly.
@@ -2851,7 +3045,8 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         audio_logits = audio_logits.index_select(0, audio_pos.to(device))
         if get_tp_world_size() > 1:
             video_logits = tensor_model_parallel_all_gather(video_logits)
-            audio_logits = tensor_model_parallel_all_gather(audio_logits)
+            if not self.final_layer.audio_out_replicated:
+                audio_logits = tensor_model_parallel_all_gather(audio_logits)
         if not skip_mask_out_condition:
             update_mask = update_mask.view(-1).to(device)
             if update_mask.shape[0] != video_logits.shape[0]:

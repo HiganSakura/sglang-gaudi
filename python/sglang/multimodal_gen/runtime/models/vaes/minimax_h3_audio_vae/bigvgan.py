@@ -145,7 +145,9 @@ class AMPBlock1(torch.nn.Module):
             xt = c1(xt)
             xt = a2(xt)
             xt = c2(xt)
-            x = xt.add_(x)
+            # Out of place, as every update of a layer output here: Gaudi eager computes an in-place add into a
+            # conv1d output wrongly (64 x 2000 samples: SNR -3 dB; devtools/hpu/minimax_h3_audio_vae_check.py).
+            x = xt + x
 
         return x
 
@@ -240,16 +242,16 @@ class BigVGAN(torch.nn.Module):
                 if xs is None:
                     xs = self.resblocks[i * self.num_kernels + j](x)
                 else:
-                    xs += self.resblocks[i * self.num_kernels + j](x)
-            x = xs.div_(self.num_kernels)
+                    xs = xs + self.resblocks[i * self.num_kernels + j](x)
+            x = xs / self.num_kernels
 
         # Post-conv
         x = self.activation_post(x)
         x = self.conv_post(x)
         # Final tanh activation
         if self.use_tanh_at_final:
-            x.tanh_()
+            x = x.tanh()
         else:
-            x.clamp_(min=-1.0, max=1.0)  # Bound the output to [-1, 1]
+            x = x.clamp(min=-1.0, max=1.0)  # Bound the output to [-1, 1]
 
         return x

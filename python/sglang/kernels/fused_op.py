@@ -152,6 +152,7 @@ _PLATFORM_METHODS: Dict[str, Tuple[str, ...]] = {
     "hip": ("forward_hip", "forward_cuda"),
     "musa": ("forward_musa",),
     "npu": ("forward_npu",),
+    "hpu": ("forward_hpu",),
     "xpu": ("forward_xpu",),
     "cpu": ("forward_cpu",),
 }
@@ -175,6 +176,7 @@ def _platform_key() -> str:
         is_cpu,
         is_cuda,
         is_hip,
+        is_hpu,
         is_musa,
         is_npu,
         is_xpu,
@@ -184,6 +186,11 @@ def _platform_key() -> str:
         return "cuda"
     if is_hip():
         return "hip"
+    # Habana Gaudi before the CPU branch: a Gaudi host has no CUDA device, and
+    # ``is_cpu()`` is False there, but checking HPU explicitly keeps the key
+    # correct even if a build ever reports both.
+    if is_hpu():
+        return "hpu"
     if is_cpu() and cpu_has_amx_support():
         return "cpu"
     if is_npu():
@@ -535,6 +542,15 @@ class BaseFusedOp(nn.Module, ABC):
                 return method
         return None
 
+    # The resolution is a *host* decision - it reads which device backends are
+    # available and picks a Python method - so it must not be traced: Dynamo
+    # would inline ``platform.machine()`` (via ``is_cpu``) and raise on the
+    # stdlib's ``uname_result`` construction.  The op records the result in
+    # ``self._forward_method``, so this costs one graph break per op instance
+    # on the first call and nothing afterwards.
+    @torch.compiler.disable(
+        reason="platform dispatch is a host decision; resolve it outside any capture"
+    )
     def _resolve_forward_method(self) -> Callable:
         """Resolve dispatch steps 3-6 (see module docstring) to one callable."""
         # 3) OOT platform override.

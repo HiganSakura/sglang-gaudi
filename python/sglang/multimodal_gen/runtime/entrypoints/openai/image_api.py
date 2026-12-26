@@ -17,7 +17,7 @@ from fastapi import (
     Request,
     UploadFile,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from PIL import Image
 
 from sglang.multimodal_gen.configs.sample.glmimage import GlmImageSamplingParams
@@ -32,9 +32,13 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
     ImageGenerationsRequest,
     ImageResponse,
     ImageResponseData,
+    VideoGenerationsRequest,
 )
 from sglang.multimodal_gen.runtime.entrypoints.openai.storage import cloud_storage
-from sglang.multimodal_gen.runtime.entrypoints.openai.stores import IMAGE_STORE
+from sglang.multimodal_gen.runtime.entrypoints.openai.stores import (
+    IMAGE_STORE,
+    VIDEO_STORE,
+)
 from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     add_common_data_to_response,
     build_sampling_params,
@@ -47,12 +51,26 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     save_image_to_path,
     temp_dir_if_disabled,
 )
+from sglang.multimodal_gen.runtime.entrypoints.openai.video_api import (
+    _build_video_sampling_params,
+    admit_video_request,
+    run_admitted_video_request,
+    video_render_quality,
+)
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
 from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.utils.request_cancel import (
+    CANCELLED_MESSAGE,
+    clear_cancel_mark,
+    is_marked_cancelled,
+)
+from sglang.multimodal_gen.runtime.utils.server_capacity import ServerCapacityError
 from sglang.srt.observability.trace import extract_trace_headers
 
+logger = init_logger(__name__)
 router = APIRouter(prefix="/v1/images", tags=["images"])
 
 
@@ -270,6 +288,98 @@ def _get_response_resize(
     return f"{width}x{height}"
 
 
+def _parse_size(size: str) -> tuple[int, int]:
+    width, height = size.split("x")
+    return int(width), int(height)
+
+
+async def _generate_through_video_path(
+    request_id: str,
+    video_body: dict[str, Any],
+    *,
+    output_dir: str,
+    server_args: Any,
+    raw_request: Request,
+) -> tuple[list[str], OutputBatch, str]:
+    """Render an images request as the model's /v1/videos request, synchronously.
+
+    Same lowering, admission, queue and final-output validation as /v1/videos; returns the validated files, the
+    scheduler result and the delivered size "WxH".
+    """
+    try:
+        video_request = VideoGenerationsRequest(**video_body, output_path=output_dir)
+        sampling = _build_video_sampling_params(request_id, video_request)
+    except (TypeError, ValueError) as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    try:
+        batch, scheduler_batches = await admit_video_request(
+            server_args,
+            sampling,
+            trace_headers=extract_trace_headers(raw_request.headers),
+        )
+    except (TypeError, ValueError) as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    # The job runs on the video pipeline: it is listed with the videos (GET /v1/videos), counts as
+    # the server's work, and is cancellable (POST /v1/videos/{id}/cancel) like any of them.
+    await VIDEO_STORE.upsert(request_id, image_video_job(request_id, sampling, server_args))
+    try:
+        save_file_path_list, result, final_media_fields = (
+            await run_admitted_video_request(batch, scheduler_batches)
+        )
+    except BaseException as e:
+        cancelled = _image_job_cancelled(request_id)
+        await VIDEO_STORE.update_fields(
+            request_id,
+            {
+                "status": "failed",
+                "completed_at": int(time.time()),
+                "error": (
+                    {"message": CANCELLED_MESSAGE, "code": "cancelled"}
+                    if cancelled
+                    else {"message": str(e) or type(e).__name__}
+                ),
+            },
+        )
+        raise
+    finally:
+        try:
+            await asyncio.to_thread(sampling.cleanup_video_request, batch)
+        except Exception:
+            logger.warning(
+                "Failed to clean up model-owned image request resources",
+                exc_info=True,
+            )
+    await VIDEO_STORE.update_fields(
+        request_id, {"status": "completed", "progress": 100, "completed_at": int(time.time())}
+    )
+    return save_file_path_list, result, final_media_fields["size"]
+
+
+def image_video_job(request_id: str, sampling: Any, server_args: Any) -> dict[str, Any]:
+    """The VIDEO_STORE entry of an images request running on the video pipeline."""
+    return {
+        "id": request_id,
+        "object": "video",
+        "model": server_args.served_model_name or "image",
+        "status": "in_progress",
+        "progress": 0,
+        "created_at": int(time.time()),
+        "size": f"{sampling.width}x{sampling.height}",
+        "seconds": "0",
+        **video_render_quality(sampling),
+        "action": {"kind": "image", "endpoint": "/v1/images/generations"},
+    }
+
+
+def _image_job_cancelled(request_id: str) -> bool:
+    output_path = get_global_server_args().output_path
+    if output_path is None:
+        return False
+    cancelled = is_marked_cancelled(output_path, request_id)
+    clear_cancel_mark(output_path, request_id)
+    return cancelled
+
+
 @router.post("/generations", response_model=ImageResponse)
 async def generations(
     request: ImageGenerationsRequest,
@@ -278,6 +388,14 @@ async def generations(
     request_id = generate_request_id()
     server_args = get_global_server_args()
     sampling_params_cls = resolve_sampling_params_cls(server_args)
+    # A video-only server refuses images at once (no prompt rewrite, no admission, no job).
+    refusal = sampling_params_cls.image_requests_refusal()
+    if refusal:
+        raise HTTPException(status_code=400, detail=refusal)
+    try:
+        video_body = sampling_params_cls.lower_image_request_to_video(request)
+    except (TypeError, ValueError) as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     model_kwargs = _image_request_model_kwargs(request, sampling_params_cls)
     output_format = _resolve_image_output_format(
         request.output_format, sampling_params_cls
@@ -288,70 +406,92 @@ async def generations(
     )
 
     with temp_dir_if_disabled(server_args.output_path) as output_dir:
-        sampling = build_sampling_params(
-            request_id,
-            prompt=prompt,
-            size=request.size,
-            width=request.width,
-            height=request.height,
-            num_outputs_per_prompt=max(1, min(int(request.n or 1), 10)),
-            output_file_name=f"{request_id}.{ext}",
-            output_path=output_dir,
-            num_frames=1,
-            seed=request.seed,
-            generator_device=request.generator_device,
-            num_inference_steps=request.num_inference_steps,
-            guidance_scale=request.guidance_scale,
-            true_cfg_scale=request.true_cfg_scale,
-            negative_prompt=request.negative_prompt,
-            max_sequence_length=(
-                request.max_sequence_length
-                if request.max_sequence_length is not None
-                else _get_extra_field(request, "max_sequence_length")
-            ),
-            flow_shift=(
-                request.flow_shift
-                if request.flow_shift is not None
-                else _get_extra_field(request, "flow_shift")
-            ),
-            enable_teacache=request.enable_teacache,
-            enable_cache_dit=_get_extra_field(request, "enable_cache_dit"),
-            cache_dit_params=_get_extra_field(request, "cache_dit_params"),
-            cfg_gate_step=_get_extra_field(request, "cfg_gate_step"),
-            attention_backend_override=_get_extra_field(
-                request, "attention_backend_override"
-            ),
-            skip_softmax_params=_get_extra_field(request, "skip_softmax_params"),
-            quality=_runtime_sampling_quality(request.quality),
-            output_compression=request.output_compression,
-            output_quality=request.output_quality,
-            diffusers_kwargs=request.diffusers_kwargs,
-            enable_upscaling=request.enable_upscaling,
-            upscaling_model_path=request.upscaling_model_path,
-            upscaling_scale=request.upscaling_scale,
-            perf_dump_path=request.perf_dump_path,
-            progressive_mode=_get_request_field_or_extra(request, "progressive_mode"),
-            progressive_levels=_get_request_field_or_extra(
-                request, "progressive_levels"
-            ),
-            progressive_delta=_get_request_field_or_extra(request, "progressive_delta"),
-            **model_kwargs,
-        )
-        trace_headers = extract_trace_headers(raw_request.headers)
-        batch = prepare_request(
-            server_args=server_args,
-            sampling_params=sampling,
-            external_trace_header=trace_headers,
-        )
-        # Add diffusers_kwargs if provided
-        if request.diffusers_kwargs:
-            batch.extra["diffusers_kwargs"] = request.diffusers_kwargs
+        usage = None
+        if video_body is not None:
+            video_body["prompt"] = prompt
+            try:
+                save_file_path_list, result, response_resize = (
+                    await _generate_through_video_path(
+                        request_id,
+                        video_body,
+                        output_dir=output_dir,
+                        server_args=server_args,
+                        raw_request=raw_request,
+                    )
+                )
+            except ServerCapacityError as e:
+                logger.info("image %s refused: %s", request_id, e)
+                return JSONResponse(status_code=413, content=e.to_response())
+            usage = await asyncio.to_thread(
+                sampling_params_cls.image_response_usage,
+                prompt=request.prompt,
+                image_sizes=[_parse_size(response_resize)] * len(save_file_path_list),
+            )
+        else:
+            sampling = build_sampling_params(
+                request_id,
+                prompt=prompt,
+                size=request.size,
+                width=request.width,
+                height=request.height,
+                num_outputs_per_prompt=max(1, min(int(request.n or 1), 10)),
+                output_file_name=f"{request_id}.{ext}",
+                output_path=output_dir,
+                num_frames=1,
+                seed=request.seed,
+                generator_device=request.generator_device,
+                num_inference_steps=request.num_inference_steps,
+                guidance_scale=request.guidance_scale,
+                true_cfg_scale=request.true_cfg_scale,
+                negative_prompt=request.negative_prompt,
+                max_sequence_length=(
+                    request.max_sequence_length
+                    if request.max_sequence_length is not None
+                    else _get_extra_field(request, "max_sequence_length")
+                ),
+                flow_shift=(
+                    request.flow_shift
+                    if request.flow_shift is not None
+                    else _get_extra_field(request, "flow_shift")
+                ),
+                enable_teacache=request.enable_teacache,
+                enable_cache_dit=_get_extra_field(request, "enable_cache_dit"),
+                cache_dit_params=_get_extra_field(request, "cache_dit_params"),
+                cfg_gate_step=_get_extra_field(request, "cfg_gate_step"),
+                attention_backend_override=_get_extra_field(
+                    request, "attention_backend_override"
+                ),
+                skip_softmax_params=_get_extra_field(request, "skip_softmax_params"),
+                quality=_runtime_sampling_quality(request.quality),
+                output_compression=request.output_compression,
+                output_quality=request.output_quality,
+                diffusers_kwargs=request.diffusers_kwargs,
+                enable_upscaling=request.enable_upscaling,
+                upscaling_model_path=request.upscaling_model_path,
+                upscaling_scale=request.upscaling_scale,
+                perf_dump_path=request.perf_dump_path,
+                progressive_mode=_get_request_field_or_extra(request, "progressive_mode"),
+                progressive_levels=_get_request_field_or_extra(
+                    request, "progressive_levels"
+                ),
+                progressive_delta=_get_request_field_or_extra(request, "progressive_delta"),
+                **model_kwargs,
+            )
+            trace_headers = extract_trace_headers(raw_request.headers)
+            batch = prepare_request(
+                server_args=server_args,
+                sampling_params=sampling,
+                external_trace_header=trace_headers,
+            )
+            # Add diffusers_kwargs if provided
+            if request.diffusers_kwargs:
+                batch.extra["diffusers_kwargs"] = request.diffusers_kwargs
 
-        save_file_path_list, result = await process_generation_batch(
-            async_scheduler_client, batch
-        )
+            save_file_path_list, result = await process_generation_batch(
+                async_scheduler_client, batch
+            )
+            response_resize = _get_response_resize(sampling, save_file_path_list[0])
         save_file_path = save_file_path_list[0]
-        response_resize = _get_response_resize(sampling, save_file_path)
         response_format = request.response_format
         if "response_format" not in request.model_fields_set:
             response_format = (
@@ -404,6 +544,8 @@ async def generations(
             is_persistent=is_persistent,
             resize=response_resize,
         )
+        if usage is not None:
+            response_kwargs["usage"] = usage
 
     return ImageResponse(**response_kwargs)
 
@@ -444,6 +586,9 @@ async def edits(
     request_id = generate_request_id()
     server_args = get_global_server_args()
     sampling_params_cls = resolve_sampling_params_cls(server_args)
+    edits_refusal = sampling_params_cls.image_edits_refusal()
+    if edits_refusal is not None:
+        raise HTTPException(status_code=400, detail=edits_refusal)
     output_format = _resolve_image_output_format(output_format, sampling_params_cls)
     # Resolve images from either `image` or `image[]` (OpenAI SDK sends `image[]` when list is provided)
     images = image or image_array

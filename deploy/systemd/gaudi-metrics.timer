@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodically refresh Intel Gaudi metrics for node_exporter
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=15s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

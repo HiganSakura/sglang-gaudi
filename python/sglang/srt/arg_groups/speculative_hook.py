@@ -583,9 +583,21 @@ def _target_checkpoint_bundles_dspark_draft(server_args: ServerArgs) -> bool:
 def _handle_dspark(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     _is_npu = cfg.device.startswith("npu")
-    if not cfg.device.startswith(("cuda", "npu")):
+    # HPU is admitted here only under the port's opt-in switch, because the rest of
+    # this function and the kernels it reaches are written for CUDA and NPU
+    # (STEP_LATENCY_NOTES.md 6.175).  Everything below that assumes cuda/npu still
+    # assumes it; this admits the device so the next assumption is the one that
+    # fails, rather than a blanket refusal that says nothing about where the port
+    # stands.  Inert unless SGLANG_HPU_DSV41_SPECULATIVE=1.
+    import os as _os
+
+    _hpu_port = cfg.device.startswith("hpu") and (
+        _os.environ.get("SGLANG_HPU_DSV41_SPECULATIVE", "0") == "1"
+    )
+    if not (cfg.device.startswith(("cuda", "npu")) or _hpu_port):
         raise ValueError(
-            "DSpark speculative decoding only supports CUDA or NPU device."
+            "DSpark speculative decoding only supports CUDA or NPU device "
+            "(HPU only under SGLANG_HPU_DSV41_SPECULATIVE=1, as a port in progress)."
         )
 
     # dp_size==1 with dp_attention is a degenerate flag under DSV4 CP; skip DP-only checks.

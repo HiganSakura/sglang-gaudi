@@ -2,9 +2,10 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.utils import is_cpu, next_power_of_2
+from sglang.srt.utils import is_cpu, is_hpu, next_power_of_2
 
 _is_cpu = is_cpu()
+_is_hpu = is_hpu()
 
 if _is_cpu:
     from sgl_kernel import fill_accept_out_cache_loc_cpu, fill_bonus_tokens_cpu
@@ -43,6 +44,11 @@ def fill_bonus_tokens_func(
             bonus_tokens,
             accept_stride,
         )
+        return
+    if _is_hpu:
+        from sglang.srt.hardware_backend.hpu.spec_chain import fill_bonus_tokens
+
+        fill_bonus_tokens(accept_tokens, accept_lens, bonus_tokens, accept_stride)
         return
     fill_bonus_tokens[(batch_size,)](
         accept_tokens,

@@ -86,7 +86,14 @@ try:
         op_name="flashinfer_fp4_quantize",
         fake_impl=_flashinfer_fp4_quantize_fake,
     )
-except ImportError:
+except Exception as exc:
+    # Not just ImportError: flashinfer is present on non-CUDA hosts (it is
+    # installed alongside the Habana stack, for one) and raises
+    # "AssertionError: Torch not compiled with CUDA enabled" while importing
+    # itself, because it queries the device at module scope. Narrowing this to
+    # ImportError let that abort any module that reaches the FP4 helpers, model
+    # config loading included -- on a Gaudi host where FP4 is never used.
+    logger.debug("flashinfer fp4_quantize unavailable (%s); FP4 path disabled", exc)
     fp4_quantize = None
 
 

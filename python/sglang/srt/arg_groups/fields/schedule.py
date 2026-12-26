@@ -77,7 +77,11 @@ class Schedule(msgspec.Struct):
     ] = 16384
     prefill_max_requests: A[
         Optional[int],
-        "The maximum number of requests in a prefill batch. If not specified, there is no limit.",
+        Arg(
+            help="The maximum number of requests in a prefill batch. If not specified, there is no limit.",
+            # The Gaudi DeepSeek-V4.1 path resolves it to 1 (arg_groups/deepseek_v4_hook.py).
+            resolvable=True,
+        ),
     ] = None
     schedule_policy: A[
         str,

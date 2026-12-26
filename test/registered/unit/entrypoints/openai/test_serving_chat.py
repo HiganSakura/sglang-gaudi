@@ -516,6 +516,36 @@ class ServingChatTestCase(unittest.TestCase):
         # the gate reads the same value the parser was built from
         self.assertIsNotNone(chat.reasoning_parser)
 
+    def test_special_think_markers_keep_special_tokens(self):
+        """With <think>/</think> registered as special tokens, the decoded text must keep them for the parser."""
+        stripping = Mock()
+        stripping.encode.side_effect = lambda text, add_special_tokens: [7]
+        stripping.decode.side_effect = lambda ids, skip_special_tokens: (
+            "" if skip_special_tokens else "</think>"
+        )
+        self.tm.tokenizer = stripping
+        self.tm._config_overrides["reasoning_parser"] = "qwen3"
+        chat = OpenAIServingChat(self.tm, self.template_manager)
+        request = ChatCompletionRequest(
+            model="x", messages=[{"role": "user", "content": "hi"}]
+        )
+        self.assertTrue(request.skip_special_tokens)
+        chat._patch_reasoning_skip_special_tokens(request)
+        self.assertFalse(request.skip_special_tokens)
+
+    def test_plain_think_markers_leave_skip_special_tokens(self):
+        keeping = Mock()
+        keeping.encode.side_effect = lambda text, add_special_tokens: [7]
+        keeping.decode.side_effect = lambda ids, skip_special_tokens: "</think>"
+        self.tm.tokenizer = keeping
+        self.tm._config_overrides["reasoning_parser"] = "qwen3"
+        chat = OpenAIServingChat(self.tm, self.template_manager)
+        request = ChatCompletionRequest(
+            model="x", messages=[{"role": "user", "content": "hi"}]
+        )
+        chat._patch_reasoning_skip_special_tokens(request)
+        self.assertTrue(request.skip_special_tokens)
+
     def test_text_only_model_rejects_media_before_generation(self):
         media_parts = {
             "image_url": {

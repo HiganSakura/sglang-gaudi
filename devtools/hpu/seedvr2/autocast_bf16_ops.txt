@@ -1,0 +1,17 @@
+addmm
+addbmm
+baddbmm
+bmm
+conv1d
+conv2d
+conv3d
+conv_transpose1d
+conv_transpose2d
+conv_transpose3d
+dot
+einsum
+linear
+matmul
+mm
+mv
+scaled_dot_product_attention

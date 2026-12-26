@@ -109,7 +109,8 @@ def validate_mamba_extra_buffer(view, model_arch: str, *, mamba_cache_chunk_size
         or get_platform().is_npu
         or get_platform().is_hip
         or get_platform().is_xpu
-    ), "extra_buffer needs CUDA/MUSA/NPU/ROCm/XPU (FLA)."
+        or get_platform().is_hpu
+    ), "extra_buffer needs CUDA/MUSA/NPU/ROCm/XPU (FLA) or Gaudi (Qwen4-Exp)."
     if view.mamba_radix_cache_strategy == "extra_buffer_lazy":
         # The PD-disagg decode pool is not wired for lazy slots.
         assert view.disaggregation_mode == "null", (

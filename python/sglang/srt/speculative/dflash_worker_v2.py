@@ -2278,6 +2278,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 draft_seq_lens,
                 ctx_lens,
                 int(sum(batch.extend_lens)),
+                batch.prefix_lens,
+                batch.extend_lens,
             )
             self._append_target_hidden_to_draft_kv_by_loc(
                 target_hidden=logits_output.hidden_states,

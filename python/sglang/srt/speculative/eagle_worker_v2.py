@@ -125,6 +125,7 @@ from sglang.srt.utils.common import (
     is_cpu,
     is_cuda,
     is_hip,
+    is_hpu,
     is_musa,
     is_npu,
     is_xpu,
@@ -347,7 +348,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             self.draft_worker.init_attention_backends()
             self.init_attention_backend()
 
-    def init_cuda_graphs(self):
+    def init_cuda_graphs(self, capture_decode_cuda_graph: bool = True):
         with (
             draft_pp_context(),
             self.draft_tp_context(
@@ -360,6 +361,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             self.draft_worker.init_cuda_graphs(capture_decode_cuda_graph=False)
             if check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE):
                 self.draft_runner.init_prefill_cuda_graph(force_for_draft_worker=True)
+            # Sets the runners (None when the deployment disabled device graphs, which it checks itself).
             self._capture_cuda_graphs()
 
         if (c := self.draft_runner.canary_manager) is not None:
@@ -504,7 +506,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         hf_config = self.draft_runner.model_config.hf_config
         if (
-            not _qsa_index_share_requested(hf_config)
+            # Gaudi's draft decode is a compiled step that runs the draft layer's own indexer.
+            is_hpu()
+            or not _qsa_index_share_requested(hf_config)
             or self.topk != 1
             or self.speculative_num_steps <= 1
             or not isinstance(self.draft_attn_backend, QwenSparseMultiStepDraftBackend)
@@ -1367,8 +1371,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
             or self._draft_worker.draft_runner.attn_backend,
         )
 
-    def init_cuda_graphs(self):
-        super().init_cuda_graphs()
+    def init_cuda_graphs(self, capture_decode_cuda_graph: bool = True):
+        super().init_cuda_graphs(capture_decode_cuda_graph=capture_decode_cuda_graph)
         # Build adaptive runtime states after target and draft backends exist.
         if self.adaptive_controller is not None:
             with (
@@ -1474,9 +1478,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 pp_proxy_tensors=pp_proxy_tensors,
                 grammar_barrier=grammar_barrier,
             )
-            # Publish before draft_extend so the fence is at verify-end.
+            # Publish before draft_extend so the fence is at verify-end. Without drafts every request advances one
+            # token: the host lengths are exact, so the next schedule needs no device read.
             if on_publish is not None:
-                on_publish(batch_output.new_seq_lens)
+                exact = self.speculative_num_steps == 0 and batch.seq_lens_cpu is not None
+                on_publish(batch_output.new_seq_lens, new_seq_lens_cpu=batch.seq_lens_cpu + 1 if exact else None)
             if (
                 self.speculative_num_steps == 0
                 and envs.SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND.get()
@@ -1556,9 +1562,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
         # Spec_v2 convention: batch.seq_lens = length BEFORE this iter's tokens.
         # Extend processed L prompt tokens; next verify iter expects same L.
         batch_output.new_seq_lens = batch.seq_lens
-        # Publish before draft_extend so the fence is at target-end.
+        # Publish before draft_extend so the fence is at target-end (the host lengths are exact too).
         if on_publish is not None:
-            on_publish(batch_output.new_seq_lens)
+            on_publish(batch_output.new_seq_lens, new_seq_lens_cpu=batch.seq_lens_cpu)
 
         # A rank that does not host the draft (prefill-side PP builds it only on
         # the last stage) forwards the target's proxy tensors and stops here.

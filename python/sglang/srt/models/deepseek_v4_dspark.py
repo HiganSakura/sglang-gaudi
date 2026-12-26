@@ -65,7 +65,7 @@ from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyMode,
     read_ragged_verify_mode,
 )
-from sglang.srt.utils import add_prefix, is_npu
+from sglang.srt.utils import add_prefix, is_hpu, is_npu
 from sglang.srt.utils.invariants import Bucket, InClosedRange, Invariant, expect
 
 logger = logging.getLogger(__name__)
@@ -77,6 +77,9 @@ _CONFIDENCE = Invariant(
     "dspark.model.confidence", Bucket.GUARD, InClosedRange(0.0, 1.0)
 )
 _is_npu = is_npu()
+_is_hpu = is_hpu()
+#: Rows a commit may hand the compiled KV-write program (a verify window is 6); more is a prefill's write.
+_COMMIT_PROGRAM_MAX_ROWS = 8
 
 
 def apply_rotary_emb(
@@ -158,6 +161,34 @@ class DSparkAttention(MqaAttentionBase):
         attn_backend,
         pool: DeepSeekV4TokenToKVPool,
     ) -> None:
+        orch = getattr(self, "_hpu_orchestrator", None)
+        shared = getattr(self, "_hpu_shared_state", None)
+        if orch is not None and shared is not None:
+            # HPU: the fused norm+rope stores below are triton/FlashMLA kernels
+            # and freqs_cis is None by design on Gaudi, so this takes the same
+            # route as write_target_hidden_kv - norm, RoPE against the shared
+            # state's real-valued swa_rotary bucket, then the rope-free write into
+            # the orchestrator's own cache (STEP_LATENCY_NOTES.md 6.184-6.235).
+            from sglang.srt.hardware_backend.hpu.dsv4.math import (
+                _pack_swa_torch,
+                apply_rope,
+                rms_norm,
+            )
+
+            k = rms_norm(kv, self.kv_norm.weight.data, self.eps)
+            k = apply_rope(
+                k, positions, shared.rotary_bucket("swa_rotary", orch._rotary_length())
+            )
+            ring_rows = int(orch.swa.shape[0])
+            tail = min(int(positions.numel()), ring_rows)
+            if tail > 0:
+                tail_positions = (
+                    positions if tail == int(positions.numel()) else positions[-tail:]
+                )
+                tail_positions = tail_positions.remainder(ring_rows).long().contiguous()
+                tail_k = (k if tail == int(k.shape[0]) else k[-tail:]).contiguous()
+                orch.swa.index_copy_(0, tail_positions, _pack_swa_torch(tail_k))
+            return
         if is_unified_kv_triton():
             # unified_kv: SWA K lives in the shared bf16 ring (swa_kv_pool is
             # None). Use the unified ring write target -- get_unified_swa_loc
@@ -192,6 +223,31 @@ class DSparkAttention(MqaAttentionBase):
         q = self.q_norm(q)
         q, _ = self.wq_b(q)
         q = q.view(-1, self.n_local_heads, self.head_dim)
+        _hpu_shared = getattr(self, "_hpu_shared_state", None)
+        _hpu_orch = getattr(self, "_hpu_orchestrator", None)
+        if _hpu_shared is not None and _hpu_orch is not None:
+            # HPU: neither rope path below can run - both consume the complex
+            # freqs_cis that Gaudi deliberately does not build (6.184, 6.236-6.238)
+            # - so the rope goes through the real-valued table the target's HPU
+            # attention uses, which the module was given at 6.190.
+            from sglang.srt.hardware_backend.hpu.dsv4.math import (
+                apply_rope,
+                rms_norm,
+            )
+
+            if self.q_head_norm:
+                q = rms_norm(q, self.q_norm.weight.data, self.eps)
+            _table = _hpu_shared.rotary_bucket(
+                "swa_rotary", _hpu_orch._rotary_length()
+            )
+            _rope = apply_rope(
+                q[..., -self.rope_head_dim :].contiguous(), positions, _table
+            )
+            q = torch.cat([q[..., : -self.rope_head_dim], _rope], dim=-1)
+            if q_out is None:
+                return q
+            q_out.copy_(q)
+            return q_out
         if not self.q_head_norm:
             if self._use_fast_kernel and not _is_npu:
                 fused_rope_inplace(
@@ -306,7 +362,18 @@ class DSparkAttention(MqaAttentionBase):
 
         if q_padded is not None:
             q = q_padded
+        # The sink must match the query's head count, and it cannot be obtained
+        # at a wider one: _local_attn_sink early-returns self.attn_sink when
+        # attn_tp_size == 1, and otherwise takes a prefix of a buffer that is
+        # n_local_heads long.  So on the padded path the sink is extended with
+        # zeros - safe because the padded heads' outputs are discarded below,
+        # where the result is truncated back to n_local_heads
+        # (STEP_LATENCY_NOTES.md 6.268-6.270).
         attn_sink = self._local_attn_sink()
+        if q_padded is not None and attn_sink.shape[0] < _PAD_NUM_HEADS:
+            attn_sink = torch.nn.functional.pad(
+                attn_sink, (0, _PAD_NUM_HEADS - attn_sink.shape[0])
+            )
 
         o = attn_backend.forward(
             q=q,
@@ -317,12 +384,53 @@ class DSparkAttention(MqaAttentionBase):
             compress_ratio=0,
             attn_sink=attn_sink,
             save_kv_cache=False,
+            # The HPU backend needs the hidden row for the shape and the prefill
+            # pass-through, and positions for the rope/ring; it distinguishes this
+            # from the layer hook by the absence of ``module``
+            # (STEP_LATENCY_NOTES.md 6.245-6.246).
+            hidden_states=hidden_states,
+            positions=positions,
+            # The backend distinguishes this from the layer hook by module being
+            # present with pre-projected q/k, and resolves the orchestrator from
+            # it through the lazy binder (STEP_LATENCY_NOTES.md 6.245-6.255).
+            module=self,
         )
 
         if o.shape[1] != self.n_local_heads:
             o = o[:, : self.n_local_heads, :]
 
-        if self._use_fast_kernel:
+        import os as _mk
+
+        if _mk.environ.get("SGLANG_HPU_DSV41_PROBE"):
+            print(
+                "DSV4_SPAN after_attention dim=%r shape=%r" % (o.dim(), tuple(o.shape)),
+                flush=True,
+            )
+        _hpu_shared_o = getattr(self, "_hpu_shared_state", None)
+        _hpu_orch_o = getattr(self, "_hpu_orchestrator", None)
+        if _mk.environ.get("SGLANG_HPU_DSV41_PROBE"):
+            print(
+                "DSV4_SPAN before_rope shared=%r orch=%r fast=%r"
+                % (_hpu_shared_o is not None, _hpu_orch_o is not None,
+                   self._use_fast_kernel),
+                flush=True,
+            )
+        if _hpu_shared_o is not None and _hpu_orch_o is not None:
+            # The output rope, on the same real-valued table as the query rope
+            # above: fused_rope_inplace consumes the complex freqs_cis that Gaudi
+            # does not build.  inverse=True is the output side, matching the
+            # orchestrator's own _finish_output call
+            # (STEP_LATENCY_NOTES.md 6.239, 6.272).
+            from sglang.srt.hardware_backend.hpu.dsv4.math import apply_rope
+
+            _table_o = _hpu_shared_o.rotary_bucket(
+                "swa_rotary", _hpu_orch_o._rotary_length()
+            )
+            _roped = apply_rope(
+                o[..., -rd:].contiguous(), positions, _table_o, inverse=True
+            )
+            o = torch.cat([o[..., :-rd], _roped], dim=-1)
+        elif self._use_fast_kernel:
             fused_rope_inplace(
                 o[..., -rd:], None, self.freqs_cis, positions=positions, inverse=True
             )
@@ -347,11 +455,25 @@ class DSparkAttention(MqaAttentionBase):
         else:
             apply_rotary_emb(o[..., -rd:], self.freqs_cis[positions], inverse=True)
 
+        import os as _eo
+
+        _ep = _eo.environ.get("SGLANG_HPU_DSV41_PROBE")
+
+        def _em(_t, _v):
+            if _ep:
+                print(
+                    "DSV4_OUT %s shape=%r contig=%r"
+                    % (_t, tuple(_v.shape), _v.is_contiguous()),
+                    flush=True,
+                )
+
+        _em("after_rope", o)
         o = o.view(
             o.shape[0],
             self.n_local_groups,
             o.shape[1] * o.shape[2] // self.n_local_groups,
         )
+        _em("after_view", o)
         wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
         if self._use_fast_kernel:
             o = _apply_wo_a_bf16_matmul(
@@ -931,8 +1053,55 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
 
     def project_target_hidden(self, main_hidden: torch.Tensor) -> torch.Tensor:
         stage0 = self.stages[0]
+        import os as _m4
+
+        if _m4.environ.get("SGLANG_HPU_DSV41_PROBE"):
+            _w = None
+            for _n, _p in stage0.main_proj.named_parameters():
+                _w = _p
+                break
+            print(
+                "DSV4_MAT4 main_proj type=%r weight=%r dev=%r contig=%r"
+                % (
+                    type(stage0.main_proj).__name__,
+                    tuple(_w.shape) if _w is not None else None,
+                    _w.device if _w is not None else None,
+                    _w.is_contiguous() if _w is not None else None,
+                ),
+                flush=True,
+            )
+            if _w is not None:
+                _w.cpu()
+                print("DSV4_MAT4 weight_bound", flush=True)
         projected, _ = stage0.main_proj(main_hidden)
-        return stage0.main_norm(projected)
+        if _m4.environ.get("SGLANG_HPU_DSV41_PROBE"):
+            print("DSV4_MAT4 projected", flush=True)
+            projected.cpu()
+            print("DSV4_MAT4 projected_bound", flush=True)
+        import os as _m5
+
+        if _m5.environ.get("SGLANG_HPU_DSV41_PROBE"):
+            _n = stage0.main_norm
+            _ws = list(_n.named_parameters()) if hasattr(_n, "named_parameters") else []
+            print(
+                "DSV4_MAT5 main_norm type=%r params=%r eps=%r"
+                % (
+                    type(_n).__name__,
+                    [(k, tuple(v.shape), str(v.device), v.is_contiguous())
+                     for k, v in _ws],
+                    getattr(_n, "eps", None),
+                ),
+                flush=True,
+            )
+            for _k, _v in _ws:
+                _v.cpu()
+            print("DSV4_MAT5 norm_weights_bound", flush=True)
+        _normed = stage0.main_norm(projected)
+        if _m5.environ.get("SGLANG_HPU_DSV41_PROBE"):
+            print("DSV4_MAT5 normed", flush=True)
+            _normed.cpu()
+            print("DSV4_MAT5 normed_bound", flush=True)
+        return _normed
 
     def write_target_hidden_kv(
         self,
@@ -942,8 +1111,68 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         positions: torch.Tensor,
         pool: DeepSeekV4TokenToKVPool,
     ) -> None:
+        # A verify window's commit (a few rows, every one inside the ring) runs as one program: the three stages'
+        # projection, norm, RoPE, pack and store (the eager loop below was 24-31 ms a round). A prefill's write
+        # carries the prompt's rows, of which only the ring's tail is kept: it stays on the eager loop.
+        if _is_hpu and int(positions.numel()) <= _COMMIT_PROGRAM_MAX_ROWS:
+            from sglang.srt.hardware_backend.hpu.dsv4 import capture as hpu_dsv4_capture
+
+            attentions = [stage.self_attn for stage in self.stages]
+            if any(getattr(attn, "_hpu_orchestrator", None) is None or getattr(attn, "_hpu_shared_state", None) is None
+                   for attn in attentions):
+                raise RuntimeError("DSpark commit on HPU: every draft stage's Gaudi attention must be bound before the KV write")
+            if int(positions.numel()) > min(int(attn._hpu_orchestrator.swa.shape[0]) for attn in attentions):
+                raise RuntimeError("DSpark commit on HPU: the verify window has more rows than the draft's SWA ring")
+            tables = [
+                attn._hpu_shared_state.rotary_bucket("swa_rotary", attn._hpu_orchestrator._rotary_length())
+                for attn in attentions
+            ]
+            hpu_dsv4_capture.compiled_commit_kv(self)(main_hidden, positions, *tables)
+            # The ring write must land before the next round's draft reads it: without this the device timed out
+            # ("Compute or dma timeout") within the first rounds, 3 of 3 boots; with a barrier here, none of 2.
+            torch.hpu.synchronize()
+            return
+        import os as _m3
+
+        if _m3.environ.get("SGLANG_HPU_DSV41_PROBE"):
+            print(
+                "DSV4_MAT3 main_hidden shape=%r contig=%r"
+                % (tuple(main_hidden.shape), main_hidden.is_contiguous()),
+                flush=True,
+            )
+            main_hidden.cpu()
+            print("DSV4_MAT3 main_hidden_bound", flush=True)
         main_x = self.project_target_hidden(main_hidden)
+        if _m3.environ.get("SGLANG_HPU_DSV41_PROBE"):
+            print("DSV4_MAT3 main_x", flush=True)
+            main_x.cpu()
+            print("DSV4_MAT3 main_x_bound", flush=True)
         swa_loc = swa_loc.to(torch.int32)
+        import os as _m6
+
+        if _m6.environ.get("SGLANG_HPU_DSV41_PROBE"):
+            print(
+                "DSV4_MAT6 main_x shape=%r contig=%r dev=%r"
+                % (tuple(main_x.shape), main_x.is_contiguous(), main_x.device),
+                flush=True,
+            )
+            main_x.cpu()
+            print("DSV4_MAT6 main_x_bound", flush=True)
+            for _i, _st in enumerate(self.stages):
+                _wkv = _st.self_attn.wkv
+                _ps = list(_wkv.named_parameters())
+                print(
+                    "DSV4_MAT6 wkv[%d] type=%r params=%r"
+                    % (
+                        _i, type(_wkv).__name__,
+                        [(k, tuple(v.shape), str(v.device), v.is_contiguous())
+                         for k, v in _ps],
+                    ),
+                    flush=True,
+                )
+                for _k, _v in _ps:
+                    _v.cpu()
+                print("DSV4_MAT6 wkv[%d]_bound" % _i, flush=True)
         kvs = CommitKvProj.execute(
             main_x=main_x,
             wkv_linears=[stage.self_attn.wkv for stage in self.stages],
@@ -954,6 +1183,8 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                 and not pool.uniform_fp8
             ),
         )
+        if _m6.environ.get("SGLANG_HPU_DSV41_PROBE"):
+            print("DSV4_MAT6 kvs n=%d" % len(kvs), flush=True)
         # Under unified_kv the swa_kv_pool is None; the caller passes a unified
         # ring loc (state_slot * ring + pos % ring, -1 for uncommitted) so the
         # store just needs to target the bf16 ring instead of the fp8 flashmla
@@ -965,6 +1196,105 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         )
         for stage, kv in zip(self.stages, kvs):
             attn = stage.self_attn
+            orch = getattr(attn, "_hpu_orchestrator", None)
+            shared = getattr(attn, "_hpu_shared_state", None)
+            if orch is not None and shared is not None:
+                # HPU: the fused norm+rope store has no implementation here - both
+                # of its branches are triton/FlashMLA kernels - and freqs_cis is
+                # None by design on this platform, because Gaudi has no complex
+                # dtype.  So do what the target's HPU attention does: norm, RoPE
+                # against the real-valued table, then the rope-free writer into the
+                # orchestrator's own cache.  (STEP_LATENCY_NOTES.md 6.184-6.201.)
+                from sglang.srt.hardware_backend.hpu.dsv4.math import (
+                    _pack_swa_torch,
+                    apply_rope,
+                    rms_norm,
+                )
+
+                import os as _m2
+
+                _p2 = _m2.environ.get("SGLANG_HPU_DSV41_PROBE")
+                if _p2:
+                    print("DSV4_MAT2 kv", flush=True)
+                    kv.cpu()
+                    _kn = getattr(attn, "kv_norm", None)
+                    _kw = getattr(_kn, "weight", None) if _kn is not None else None
+                    print(
+                        "DSV4_MAT7 kv_norm type=%r weight=%r dev=%r contig=%r "
+                        "eps=%r has_kv_norm=%r"
+                        % (
+                            type(_kn).__name__ if _kn is not None else None,
+                            tuple(_kw.shape) if _kw is not None else None,
+                            str(_kw.device) if _kw is not None else None,
+                            _kw.is_contiguous() if _kw is not None else None,
+                            getattr(attn, "eps", None),
+                            hasattr(attn, "kv_norm"),
+                        ),
+                        flush=True,
+                    )
+                    if _kw is not None:
+                        _kw.data.cpu()
+                        print("DSV4_MAT7 kv_norm_weight_bound", flush=True)
+                k = rms_norm(kv, attn.kv_norm.weight.data, attn.eps)
+                if _p2:
+                    print("DSV4_MAT2 norm", flush=True)
+                    k.cpu()
+                # The length comes from the orchestrator: its bucket already covers
+                # every rotated position, so nothing is read back from the device.
+                k = apply_rope(
+                    k,
+                    positions,
+                    shared.rotary_bucket("swa_rotary", orch._rotary_length()),
+                )
+                ring_rows = int(orch.swa.shape[0])
+                tail = min(int(positions.numel()), ring_rows)
+                if tail > 0:
+                    # .contiguous(), because the validator rejects a strided view
+                    # whose base never materialised - "Strided Params Has Value: 1"
+                    # - and these slices are exactly that (6.193-6.201).
+                    tail_positions = (
+                        positions if tail == int(positions.numel())
+                        else positions[-tail:]
+                    )
+                    tail_positions = tail_positions.remainder(ring_rows).long().contiguous()
+                    tail_k = (
+                        k if tail == int(k.shape[0]) else k[-tail:]
+                    ).contiguous()
+                    import os as _po
+
+                    if _po.environ.get("SGLANG_HPU_DSV41_PROBE"):
+                        # Bisect: pack into a fresh buffer of the same shape first.
+                        # If this succeeds and the orch.swa write below fails, the
+                        # rejection follows the buffer; if this fails, it follows
+                        # pack_swa or the index.
+                        _probe = torch.zeros_like(orch.swa)
+                        _probe.index_copy_(
+                            0, tail_positions, _pack_swa_torch(tail_k)
+                        )
+                        print("DSV4_PROBE fresh_buffer_ok", flush=True)
+                    import os as _mo
+
+                    if _mo.environ.get("SGLANG_HPU_DSV41_PROBE"):
+                        # Force each operand to materialise, in order, so the last
+                        # marker printed before the failure names the unbound one
+                        # (STEP_LATENCY_NOTES.md 6.210).
+                        print("DSV4_MAT swa", flush=True)
+                        orch.swa.cpu()
+                        print("DSV4_MAT pos", flush=True)
+                        tail_positions.cpu()
+                        print("DSV4_MAT packed", flush=True)
+                        _pack_swa_torch(tail_k).cpu()
+                        print("DSV4_MAT all_bound", flush=True)
+                    # _pack_swa_torch, not pack_swa: the latter prefers the native
+                    # custom_deepseek_v41_swa_pack_bf16_gaudi2 op on HPU, whose
+                    # result does not materialise here, while this pure-torch
+                    # implementation is what every other device uses
+                    # (STEP_LATENCY_NOTES.md 6.221).
+                    orch.swa.index_copy_(
+                        0, tail_positions, _pack_swa_torch(tail_k)
+                    )
+                    print("DSV4_PROBE orch_swa_ok", flush=True)
+                continue
             store_kv(
                 layer_id=attn.layer_id,
                 swa_loc=swa_loc,
@@ -998,9 +1328,14 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         if input_embeds is None:
             input_embeds = self.forward_embed(input_ids)
         x = input_embeds
-        pre = None
-        for stage in self.stages:
-            x, pre = stage(positions, x, forward_batch, pre)
+        if _is_hpu:
+            from sglang.srt.hardware_backend.hpu.dsv4 import capture as hpu_dsv4_capture
+
+            x, pre = hpu_dsv4_capture.compiled_draft_stages(self)(positions, x, forward_batch)
+        else:
+            pre = None
+            for stage in self.stages:
+                x, pre = stage(positions, x, forward_batch, pre)
         if self.hc_pre_from_prev_sublayer:
             from sglang.kernels.ops.layernorm.mhc import hc_combine
 

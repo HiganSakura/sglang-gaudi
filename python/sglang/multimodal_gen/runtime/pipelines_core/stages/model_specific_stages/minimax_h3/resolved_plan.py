@@ -26,6 +26,8 @@ from typing import Any
 import msgspec
 
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.constants import (
+    MINIMAX_H3_OUTPUT_MODE_STILL,
+    MINIMAX_H3_STILL_FRAME_COUNT,
     MINIMAX_H3_SUPPORTED_FPS,
     warn_unverified_short_edge,
 )
@@ -186,10 +188,27 @@ def _resolve_shape(
     target: Mapping[str, Any],
     *,
     geometry_source: str,
+    still: bool = False,
     auto_aspect_ratio: str | None = None,
     auto_geometry_source: str | None = None,
 ) -> dict[str, Any]:
     fps = MINIMAX_H3_SUPPORTED_FPS
+    if still:
+        frame_count = MINIMAX_H3_STILL_FRAME_COUNT
+        shape = {
+            "fps": fps,
+            "frame_count": frame_count,
+            "video_latent_t": minimax_h3_video_latent_t(frame_count),
+            "audio_latent_t": minimax_h3_audio_latent_t(frame_count / fps),
+            "geometry_source": geometry_source,
+            "output_mode": MINIMAX_H3_OUTPUT_MODE_STILL,
+        }
+        return _resolve_spatial(
+            shape,
+            target,
+            auto_aspect_ratio=auto_aspect_ratio,
+            auto_geometry_source=auto_geometry_source,
+        )
     if "duration_seconds" not in target:
         # ref2va duration_from_audio_reference: temporal shape resolves at
         # material time from the reference audio probe. Validation
@@ -268,6 +287,7 @@ def minimax_h3_resolve_plan(canonical: Mapping[str, Any]) -> MiniMaxH3ResolvedPl
         "seed",
         "flow_shift",
         "audio_flow_shift",
+        "output_mode",
     }
     unknown = set(canonical) - allowed_keys
     if unknown:
@@ -311,9 +331,13 @@ def minimax_h3_resolve_plan(canonical: Mapping[str, Any]) -> MiniMaxH3ResolvedPl
                 "conditions with frame_index [0], [-1], or [0, -1], got "
                 f"{signatures!r}"
             )
+    output_mode = canonical.get("output_mode")
+    if output_mode not in (None, MINIMAX_H3_OUTPUT_MODE_STILL):
+        raise ValueError(f"canonical output_mode must be 'still' or absent, got {output_mode!r}")
     shape = _resolve_shape(
         canonical["target"],
         geometry_source=profile.geometry_source,
+        still=output_mode == MINIMAX_H3_OUTPUT_MODE_STILL,
         auto_aspect_ratio=profile.auto_aspect_ratio,
         auto_geometry_source=profile.auto_geometry_source,
     )
@@ -424,6 +448,10 @@ MINIMAX_H3_CANONICAL_REQUEST_EXTRA_KEY = "minimax_h3_canonical_request"
 MINIMAX_H3_RESOLVED_PLAN_EXTRA_KEY = "minimax_h3_resolved_plan"
 
 
+def minimax_h3_shape_is_still(shape: Mapping[str, Any]) -> bool:
+    return shape.get("output_mode") == MINIMAX_H3_OUTPUT_MODE_STILL
+
+
 def minimax_h3_plan_from_batch(batch: Any) -> MiniMaxH3ResolvedPlan | None:
     """Resolve (once) and cache the plan for a Req carrying a canonical request.
 
@@ -461,4 +489,5 @@ __all__ = [
     "minimax_h3_plan_from_batch",
     "minimax_h3_resolve_plan",
     "minimax_h3_resolve_spatial_shape",
+    "minimax_h3_shape_is_still",
 ]

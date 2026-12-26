@@ -25,7 +25,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     input_to_float8,
     normalize_e4m3fn_to_e4m3fnuz,
 )
-from sglang.srt.utils import set_weight_attrs
+from sglang.srt.utils import is_hpu, set_weight_attrs
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     )
 
 _is_fp8_fnuz = is_fp8_fnuz()
+_is_hpu = is_hpu()
 
 
 class W8A8Fp8Config(QuantizationConfig):
@@ -55,8 +56,14 @@ class W8A8Fp8Config(QuantizationConfig):
     - If CUTLASS is not supported: Falls back to per-tensor weight quantization
     """
 
-    def __init__(self, is_checkpoint_fp8_serialized: bool = False):
+    def __init__(
+        self,
+        is_checkpoint_fp8_serialized: bool = False,
+        ignored_layers: Optional[List[str]] = None,
+    ):
         self.is_checkpoint_fp8_serialized = is_checkpoint_fp8_serialized
+        # Module paths left unquantized (dotted-boundary matches, ``is_layer_skipped``), e.g. ["mlp.gate", "visual"].
+        self.ignored_layers = ignored_layers or []
 
     @classmethod
     def get_supported_act_dtypes(cls) -> List[torch.dtype]:
@@ -80,7 +87,13 @@ class W8A8Fp8Config(QuantizationConfig):
         is_checkpoint_fp8_serialized = (
             "compressed-tensors" in quant_method or "w8a8_fp8" in quant_method
         )
-        return cls(is_checkpoint_fp8_serialized=is_checkpoint_fp8_serialized)
+        ignored_layers = cls.get_from_keys_or(
+            config, ["ignored_layers", "modules_to_not_convert"], None
+        )
+        return cls(
+            is_checkpoint_fp8_serialized=is_checkpoint_fp8_serialized,
+            ignored_layers=ignored_layers,
+        )
 
     def get_quant_method(
         self,
@@ -89,10 +102,37 @@ class W8A8Fp8Config(QuantizationConfig):
     ) -> Optional[QuantizeMethodBase]:
         from sglang.srt.layers.linear import LinearBase
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+        from sglang.srt.layers.quantization.unquant import (
+            UnquantizedFusedMoEMethod,
+            UnquantizedLinearMethod,
+        )
+        from sglang.srt.layers.quantization.utils import is_layer_skipped
 
+        if isinstance(layer, (LinearBase, FusedMoE)) and is_layer_skipped(
+            prefix, self.ignored_layers
+        ):
+            return (
+                UnquantizedLinearMethod()
+                if isinstance(layer, LinearBase)
+                else UnquantizedFusedMoEMethod(
+                    layer.use_triton_kernels, layer.use_flashinfer_trtllm_moe
+                )
+            )
         if isinstance(layer, LinearBase):
+            if _is_hpu and self.is_checkpoint_fp8_serialized:
+                from sglang.srt.hardware_backend.hpu.linear_fp8_online import (
+                    HPUChannelFp8LinearMethod,
+                )
+
+                return HPUChannelFp8LinearMethod(self)
             return W8A8Fp8LinearMethod(self)
         elif isinstance(layer, FusedMoE):
+            if _is_hpu and self.is_checkpoint_fp8_serialized:
+                from sglang.srt.hardware_backend.hpu.moe_bf16 import (
+                    HPUChannelFp8MoEMethod,
+                )
+
+                return HPUChannelFp8MoEMethod(self)
             return W8A8FP8MoEMethod(self)
         return None
 

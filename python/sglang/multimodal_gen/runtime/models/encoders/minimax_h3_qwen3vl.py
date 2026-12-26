@@ -52,6 +52,19 @@ def _is_unconsumed_checkpoint_weight(name: str, selected_layer: int) -> bool:
     return bool(match and int(match.group(1)) >= selected_layer)
 
 
+
+# Text lengths the encoder runs at on Gaudi: every new sequence length compiles and caches another set of graphs on the
+# device, which grew a 2-card server out of memory over a few distinct prompts.
+_HPU_TEXT_LENGTH_MULTIPLE = 256
+
+
+def _padded_text_length(tokens: int) -> int:
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+
+    if not current_platform.is_hpu():
+        return tokens
+    return -(-tokens // _HPU_TEXT_LENGTH_MULTIPLE) * _HPU_TEXT_LENGTH_MULTIPLE
+
 class _FrozenLinear(nn.Module):
     def __init__(self, weight: torch.Tensor, bias: torch.Tensor | None) -> None:
         super().__init__()
@@ -363,6 +376,15 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
                 host_video_grid_thw,
                 attention_mask=torch.ones_like(host_ids),
             )
+        tokens = int(host_ids.shape[1])
+        padded = _padded_text_length(tokens)
+        if padded > tokens:
+            # The encoder is causal: tokens appended after the prompt do not change its hidden states, and a few
+            # padded lengths keep the HPU graph cache (one compiled graph a new shape) from growing every prompt.
+            host_ids = torch.cat([host_ids, host_ids.new_zeros((1, padded - tokens))], dim=1)
+            if position_ids is not None:
+                tail = position_ids[..., -1:] + torch.arange(1, padded - tokens + 1, dtype=position_ids.dtype)
+                position_ids = torch.cat([position_ids, tail], dim=-1)
         ids = host_ids.to(self.device)
         call_kwargs: dict[str, Any] = {
             "input_ids": ids,
@@ -379,11 +401,11 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
             )
             call_kwargs["video_grid_thw"] = host_video_grid_thw
 
-        hidden = self(**call_kwargs).last_hidden_state[0]
+        hidden = self(**call_kwargs).last_hidden_state[0][:tokens]
         if self.conditioning_projection is not None:
             hidden = self.conditioning_projection(hidden)
         hidden = hidden.to(torch.bfloat16)
-        expected_shape = [int(ids.shape[1]), self.hidden_dim]
+        expected_shape = [tokens, self.hidden_dim]
         if list(hidden.shape) != expected_shape:
             raise ValueError(
                 f"unexpected hidden shape {list(hidden.shape)}, "

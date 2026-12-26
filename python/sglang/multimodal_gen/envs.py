@@ -479,6 +479,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SGLANG_USE_ROCM_VAE_CONV2D": _lazy_bool("SGLANG_USE_ROCM_VAE_CONV2D"),
     # ROCm: use BF16 compute for the Conv2D replacement (implies CONV2D=true)
     "SGLANG_USE_ROCM_VAE_CONV2D_BF16": _lazy_bool("SGLANG_USE_ROCM_VAE_CONV2D_BF16"),
+    # Gaudi: run MiniMax-H3's DiT blocks from the recipes compiled ahead of time in this directory
+    # (devtools/hpu/minimax_h3_aot.sh); a packed length with no compiled bucket is then an error
+    "SGLANG_DIFFUSION_HPU_H3_AOT_DIR": _lazy_path("SGLANG_DIFFUSION_HPU_H3_AOT_DIR"),
+    # Gaudi MiniMax-H3: the largest reference-image short edge (px) this server's device memory encodes;
+    # larger references are refused (413) or, with fit_references, shrunk. Unset: no limit; 0: none at all.
+    "SGLANG_DIFFUSION_HPU_H3_MAX_REFERENCE_SHORT_EDGE": _lazy_int("SGLANG_DIFFUSION_HPU_H3_MAX_REFERENCE_SHORT_EDGE"),
+    # Gaudi: the built csrc/hpu libraries (hpu_runtime_pt2 gives AOT launches their card addresses)
+    "SGLANG_DIFFUSION_HPU_NATIVE_DIR": _lazy_path("SGLANG_DIFFUSION_HPU_NATIVE_DIR"),
 }
 
 # Add cache-dit Secondary Transformer Env Vars via programmatic generation to reduce duplication

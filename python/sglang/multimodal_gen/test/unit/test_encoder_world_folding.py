@@ -315,6 +315,37 @@ def test_finalize_fold_ignores_size_but_needs_divisible(monkeypatch):
     assert _finalize(monkeypatch, 2560, 6, 9728, "fold", group_size=4) is None
 
 
+def test_finalize_fold_over_replica_slices(monkeypatch):
+    # Qwen3-VL (64 heads, 8 KV heads) over a 6-rank replica: no 6-way split, so fold pairs of ranks.
+    def finalize(kv_heads, group_size):
+        monkeypatch.setattr(
+            _base_mod,
+            "get_folding_tp_group",
+            lambda config: SimpleNamespace(world_size=group_size),
+        )
+        enc = _enc(5120, 64, 25600)
+        enc.num_key_value_heads = kv_heads
+        enc.parallel_folding_mode = "replica"
+        finalize_encoder_folding(enc, "fold")
+        return enc.parallel_folding_mode, enc.parallel_folding_size
+
+    assert finalize(8, 6) == ("replica_slices", 2)
+    # Whole-replica folding is unchanged where it divides.
+    assert finalize(8, 4) == ("replica", None)
+    # Nothing divides: unfolded, as before.
+    assert finalize(7, 6) == (None, None)
+
+
+def test_dims_divide_checks_kv_heads_and_vision_tower():
+    enc = _enc(5120, 64, 25600)
+    assert _encoder_dims_divide(enc, 4)
+    enc.num_key_value_heads = 8
+    assert _encoder_dims_divide(enc, 4) and not _encoder_dims_divide(enc, 16)
+    # A vision tower on the same group: 12 heads split 4 ways, not 8.
+    enc.vision_config = {"num_heads": 12, "intermediate_size": 4304}
+    assert _encoder_dims_divide(enc, 4) and not _encoder_dims_divide(enc, 8)
+
+
 def test_finalize_mode_none_is_noop(monkeypatch):
     # nothing proposed -> stays replicated regardless of policy.
     assert _finalize(monkeypatch, 5120, 32, 32768, "auto", mode=None) is None

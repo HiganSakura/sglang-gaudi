@@ -32,6 +32,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_hip,
+    is_hpu,
     is_npu,
     next_power_of_2,
     support_triton,
@@ -42,6 +43,10 @@ _is_hip = is_hip()
 _is_npu = is_npu()
 _is_cuda = is_cuda()
 _is_cpu = is_cpu()
+_is_hpu = is_hpu()
+
+if _is_hpu:
+    from sglang.srt.hardware_backend.hpu import decode_slots as hpu_decode_slots
 
 if _is_cpu:
     from sgl_kernel import assign_req_to_token_pool_cpu
@@ -110,10 +115,11 @@ def get_last_loc(
     prefix_lens_tensor: torch.Tensor,
 ) -> torch.Tensor:
     prefill_backend, decode_backend = attention_backends()
-    uses_triton_dispatch = prefill_backend not in (
-        "ascend",
-        "torch_native",
-    ) and decode_backend not in ("ascend", "torch_native")
+    uses_triton_dispatch = (
+        not _is_hpu
+        and prefill_backend not in ("ascend", "torch_native")
+        and decode_backend not in ("ascend", "torch_native")
+    )
 
     if (_is_hip or _is_npu) and uses_triton_dispatch:
         # HIP and NPU DSV4: the legacy get_last_loc_triton kernel emits a
@@ -181,19 +187,26 @@ def alloc_paged_token_slots_extend(
     extend_num_tokens: int,
     req_pool_indices: Optional[torch.Tensor] = None,
     batch=None,
+    last_loc_cpu: Optional[torch.Tensor] = None,
 ):
     # Over estimate the number of tokens: assume each request needs a new page
     # (one page per CLASS per request under sharding — the min-class
     # availability floor must cover every request's ceil(K_i/N) rounding,
     # matching the N*ps per-request admission reserve).
+    from sglang.srt.hardware_backend.hpu.lazy import flush_lazy_graph as _fs2
+
+    _fs2("Q2-entry")
     allocator = tree_cache.token_to_kv_pool_allocator
     num_tokens = extend_num_tokens + len(seq_lens_cpu) * (
         allocator.page_size * page_interleave_shard_size(allocator)
     )
     evict_from_tree_cache(tree_cache, num_tokens)
+    _fs2("Q3-post-evict")
 
     is_dsv4 = req_pool_indices is not None and hasattr(allocator, "c128_attn_allocator")
     extra_alloc_kwargs = {}
+    if last_loc_cpu is not None:
+        extra_alloc_kwargs["last_loc_cpu"] = last_loc_cpu
     kv_shard_rotation_bases = None
     if page_interleave_shard_size(allocator) > 1:
         kv_shard_rotation_bases = _kv_shard_rotation_bases(
@@ -370,6 +383,9 @@ def alloc_for_extend(
     )
     prefix_lens_device = prefix_lens_cpu.to(batch.device, non_blocking=True)
     extend_lens_device = extend_lens_cpu.to(batch.device, non_blocking=True)
+    from sglang.srt.hardware_backend.hpu.lazy import flush_lazy_graph as _fa
+
+    _fa("P4-post-lens")
 
     # Allocate req slots (raises RuntimeError if the pool is exhausted)
     req_pool_indices = alloc_req_slots(
@@ -380,6 +396,9 @@ def alloc_for_extend(
     )
     req_pool_indices_device = req_pool_indices_cpu.to(batch.device, non_blocking=True)
 
+    from sglang.srt.hardware_backend.hpu.lazy import flush_lazy_graph as _fb
+
+    _fb("P5-post-reqslots")
     # Allocate KV cache (throws exception on failure)
     alloc_page_size = _alloc_page_size(batch)
     if reuse_kv is not None and any(reuse_kv):
@@ -400,18 +419,37 @@ def alloc_for_extend(
             (t[-1:] if len(t) > 0 else torch.full((1,), -1, device=batch.device))
             for t in prefix_tensors
         ]
+        from sglang.srt.hardware_backend.hpu.lazy import flush_lazy_graph as _fs
+
+        _fs("Q1-post-cat")
+        _last_loc_t = torch.cat(last_loc)
+        # Materialise the host copy HERE, where the value is produced.  The paged allocator needs a
+        # Python list, and reading a device tensor there fails under the lazy frontend because by
+        # then it belongs to a graph that was never marked (SERVING_PERFORMANCE.md 273-275).
+        _last_loc_cpu = None
+        if last_loc and last_loc[0].device.type == "hpu":
+            from sglang.srt.hardware_backend.hpu.lazy import lazy_mode_enabled as _lz
+
+            if _lz():
+                _fs("Q1a-pre-host-copy")
+                _last_loc_cpu = _last_loc_t.cpu()
+        _fs("Q1b-post-cat")
         out_cache_loc = alloc_paged_token_slots_extend(
             tree_cache=batch.tree_cache,
             prefix_lens=prefix_lens_device,
             prefix_lens_cpu=prefix_lens_cpu,
             seq_lens=batch.seq_lens,
             seq_lens_cpu=batch.seq_lens_cpu,
-            last_loc=torch.cat(last_loc),
+            last_loc=_last_loc_t,
             extend_num_tokens=batch.extend_num_tokens,
             req_pool_indices=req_pool_indices_device,
             batch=batch,
+            last_loc_cpu=_last_loc_cpu,
         )
 
+    from sglang.srt.hardware_backend.hpu.lazy import flush_lazy_graph as _fc
+
+    _fc("P6-post-pagedalloc")
     # Write to req_to_token_pool
     write_cache_indices(
         out_cache_loc,
@@ -444,6 +482,7 @@ def alloc_for_extend(
             batch.seq_lens_cpu,
         )
 
+    _fc("P7-post-write")
     for req, seq_len in zip(batch.reqs, batch.seq_lens_cpu.tolist()):
         req.kv.kv_allocated_len = seq_len
         req.kv.kv_committed_len = seq_len
@@ -592,39 +631,47 @@ def alloc_for_decode(batch: ScheduleBatch, token_per_req: int) -> torch.Tensor:
         out_cache_loc: allocated cache locations
     """
 
-    batch.maybe_evict_swa()
+    out_cache_loc = None
+    if _is_hpu:
+        # Gaudi: from the host mirror of each request's last slots, one copy and two writes
+        # (hardware_backend/hpu/decode_slots.py).
+        out_cache_loc = hpu_decode_slots.allocate(batch, token_per_req)
+    if out_cache_loc is None:
+        batch.maybe_evict_swa()
 
-    seq_lens_gpu = batch.seq_lens
-    bs = seq_lens_gpu.shape[0]
+        seq_lens_gpu = batch.seq_lens
+        bs = seq_lens_gpu.shape[0]
 
-    if _alloc_page_size(batch) == 1:
-        # Non-paged allocation
-        out_cache_loc = alloc_token_slots(batch.tree_cache, bs * token_per_req)
-    else:
-        # Paged allocation
-        last_loc = batch.req_to_token_pool.req_to_token[
-            batch.req_pool_indices, seq_lens_gpu - 1
-        ]
-        seq_lens_next = seq_lens_gpu + token_per_req
-        out_cache_loc = alloc_paged_token_slots_decode(
-            tree_cache=batch.tree_cache,
-            seq_lens=seq_lens_next,
-            seq_lens_cpu=batch.seq_lens_cpu + token_per_req,
-            last_loc=last_loc,
-            token_per_req=token_per_req,
-            req_pool_indices=batch.req_pool_indices,
-            batch=batch,
+        if _alloc_page_size(batch) == 1:
+            # Non-paged allocation
+            out_cache_loc = alloc_token_slots(batch.tree_cache, bs * token_per_req)
+        else:
+            # Paged allocation
+            last_loc = batch.req_to_token_pool.req_to_token[
+                batch.req_pool_indices, seq_lens_gpu - 1
+            ]
+            seq_lens_next = seq_lens_gpu + token_per_req
+            out_cache_loc = alloc_paged_token_slots_decode(
+                tree_cache=batch.tree_cache,
+                seq_lens=seq_lens_next,
+                seq_lens_cpu=batch.seq_lens_cpu + token_per_req,
+                last_loc=last_loc,
+                token_per_req=token_per_req,
+                req_pool_indices=batch.req_pool_indices,
+                batch=batch,
+            )
+
+        # Write to req_to_token_pool
+        if batch.model_config.is_encoder_decoder:
+            locs = batch.encoder_lens + seq_lens_gpu
+        else:
+            locs = seq_lens_gpu.clone()
+
+        batch.req_to_token_pool.write(
+            (batch.req_pool_indices, locs), out_cache_loc.to(torch.int32)
         )
-
-    # Write to req_to_token_pool
-    if batch.model_config.is_encoder_decoder:
-        locs = batch.encoder_lens + seq_lens_gpu
-    else:
-        locs = seq_lens_gpu.clone()
-
-    batch.req_to_token_pool.write(
-        (batch.req_pool_indices, locs), out_cache_loc.to(torch.int32)
-    )
+        if _is_hpu:
+            hpu_decode_slots.record(batch, token_per_req, out_cache_loc)
 
     # DSV4-NPU hook: no-op on non-DSV4 paths.
     if _is_npu:
@@ -685,6 +732,83 @@ def assign_req_to_token_pool(
         load_offset += BLOCK_SIZE
 
 
+def assign_req_to_token_pool_hpu(
+    req_pool_indices: torch.Tensor,
+    req_to_token: torch.Tensor,
+    start_offset: torch.Tensor,
+    end_offset: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+    total: Optional[int] = None,
+) -> None:
+    """Pure-torch equivalent of the Triton ``assign_req_to_token_pool``.
+
+    Request ``i`` writes ``out_cache_loc`` into row ``req_pool_indices[i]`` of
+    ``req_to_token`` at ``[start_offset[i], end_offset[i])``, reading
+    ``out_cache_loc`` from the running total of the earlier requests' lengths -
+    what the kernel's ``tl.sum(end - start, mask=length_offset < pid)`` computes
+    (allocation.py:690-705).  The CPU branch cannot be used instead: it is a
+    wrapper around a compiled op, and importing it fails with ``No module named
+    'common_ops'`` on this host (STEP_LATENCY_NOTES.md 6.224).
+
+    Vectorised rather than looped, so the only host read is the total length; a
+    per-request loop would put a device synchronisation on every step. A caller
+    that knows the total passes it, and there is no host read.
+    """
+    lengths = (end_offset - start_offset).to(torch.long)
+    if total is None:
+        total = int(lengths.sum())
+    if total <= 0:
+        return
+    ends = torch.cumsum(lengths, 0)
+    out_starts = ends - lengths
+    positions = torch.arange(total, device=req_to_token.device)
+    owners = torch.searchsorted(ends, positions, right=True)
+    rows = req_pool_indices[owners].to(torch.long)
+    cols = start_offset[owners].to(torch.long) + (positions - out_starts[owners])
+    req_to_token[rows, cols] = out_cache_loc[:total]
+
+
+def assign_extend_cache_locs_hpu(
+    *,
+    req_pool_indices: torch.Tensor,
+    req_to_token: torch.Tensor,
+    start_offset: torch.Tensor,
+    end_offset: torch.Tensor,
+    batch_size: int,
+    draft_token_num: int,
+    device,
+) -> torch.Tensor:
+    """Pure-torch equivalent of the Triton ``assign_extend_cache_locs``.
+
+    The mirror of :func:`assign_req_to_token_pool_hpu`: request ``i`` *reads*
+    ``req_to_token[req_pool_indices[i], start_offset[i]:end_offset[i]]`` and
+    writes it into ``out_cache_loc`` from the running total of the earlier
+    requests' lengths - which is what the kernel's
+    ``tl.sum(end - start, mask=length_offset < pid)`` computes, with the load and
+    the store the other way round (cache_locs.py:394-425).
+
+    Reached through ``HPUSRTPlatform.get_speculative_cache_locs_fn`` because the
+    shared dispatch allocates and returns only for cuda, hip, musa and xpu, and
+    returns ``None`` for anything else - which the caller then ``.view``s
+    (STEP_LATENCY_NOTES.md 6.227-6.228).
+    """
+    out_cache_loc = torch.empty(
+        (batch_size * draft_token_num,), dtype=torch.int64, device=device
+    )
+    lengths = (end_offset - start_offset).to(torch.long)
+    total = int(lengths.sum())
+    if total <= 0:
+        return out_cache_loc
+    ends = torch.cumsum(lengths, 0)
+    out_starts = ends - lengths
+    positions = torch.arange(total, device=device)
+    owners = torch.searchsorted(ends, positions, right=True)
+    rows = req_pool_indices[owners].to(torch.long)
+    cols = start_offset[owners].to(torch.long) + (positions - out_starts[owners])
+    out_cache_loc[:total] = req_to_token[rows, cols].to(torch.int64)
+    return out_cache_loc
+
+
 def assign_req_to_token_pool_func(
     req_pool_indices: torch.Tensor,
     req_to_token: torch.Tensor,
@@ -692,7 +816,23 @@ def assign_req_to_token_pool_func(
     end_offset: torch.Tensor,
     out_cache_loc: torch.Tensor,
     batch_size: int,
+    total: Optional[int] = None,
 ):
+    """``total``: the tokens written (sum of end - start), when the caller knows it on the host."""
+    if _is_hpu:
+        # The Triton kernel below has no HPU backend, and the CPU branch is a
+        # wrapper around a compiled op whose import fails with "No module named
+        # 'common_ops'" here, so HPU needs its own implementation
+        # (STEP_LATENCY_NOTES.md 6.223-6.224).
+        assign_req_to_token_pool_hpu(
+            req_pool_indices,
+            req_to_token,
+            start_offset,
+            end_offset,
+            out_cache_loc,
+            total,
+        )
+        return
     if _is_cpu:
         assign_req_to_token_pool_cpu(
             req_pool_indices,
@@ -771,6 +911,7 @@ def alloc_for_spec_decode(
             nxt_kv_lens,
             out_cache_loc,
             len(reqs),
+            total=num_needed_tokens,
         )
 
     nxt_kv_lens_list = nxt_kv_lens_cpu.tolist()

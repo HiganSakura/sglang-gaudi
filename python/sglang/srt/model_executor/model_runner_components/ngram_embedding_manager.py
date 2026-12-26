@@ -175,6 +175,7 @@ class NgramEmbeddingManager:
             # DECODE reads is written here: the n - 1 tokens before the one
             # prefill sampled, which is the token decode feeds next.
             history = self.engram_hasher.history
+            self.engram_hasher.sync_device_history()
             rows = []
             for req in batch.reqs:
                 # full_untruncated_fill_ids is only refreshed on the extend and
@@ -191,6 +192,10 @@ class NgramEmbeddingManager:
             history[slots] = torch.tensor(
                 rows, dtype=history.dtype, device=history.device
             ).view(len(rows), n1)
+            if self.engram_hasher.history_host is not None:
+                self.engram_hasher.history_host[slots.cpu()] = torch.tensor(
+                    rows, dtype=torch.int32
+                ).view(len(rows), n1)
             return
         if not batch.forward_mode.is_extend_without_speculative():
             return
@@ -200,9 +205,10 @@ class NgramEmbeddingManager:
             lo = max(0, start - n1)
             ids = req.full_untruncated_fill_ids[lo:start]
             rows.append([0] * (n1 - len(ids)) + list(ids))
-        batch.engram_history = torch.tensor(
-            rows, dtype=torch.int32, device=self.engram_hasher.history.device
-        ).view(len(rows), n1)
+        # Gaudi hashes on the host (``EngramHasher._torch_hash_ids``), so the rows stay there instead of making a round
+        # trip through the device.
+        device = "cpu" if self.engram_hasher.history_host is not None else self.engram_hasher.history.device
+        batch.engram_history = torch.tensor(rows, dtype=torch.int32, device=device).view(len(rows), n1)
 
 
 def update_ngram_token_table_after_sampling(

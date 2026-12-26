@@ -46,21 +46,31 @@ def alloc_extend_naive(
     page_size,
     device,
 ):
+    from sglang.srt.hardware_backend.hpu.lazy import flush_lazy_graph as _fr
+
+    _fr("R0-entry")
     extend_lens = seq_lens - prefix_lens
     end_pos = torch.cumsum(extend_lens, 0)
     start_pos = end_pos - extend_lens
+    _fr("R1-lens")
 
     extend_num_tokens = out_indices.shape[0]
+    _fr("R2-numtok")
     if extend_num_tokens == 0:
         return
 
     j = torch.arange(extend_num_tokens, device=device, dtype=torch.int64)
+    _fr("R2a-arange")
     owner = torch.searchsorted(end_pos, j, right=True)
+    _fr("R2b-searchsorted")
     local = j - start_pos[owner]
+    _fr("R2c-local")
     last_loc_g = last_loc[owner]
+    _fr("R3-owner")
 
     ceil_prefix = (prefix_lens + page_size - 1) // page_size * page_size
     floor_seq = seq_lens // page_size * page_size
+    _fr("R4-preflen")
 
     if free_pages.numel() == 0:
         # Only valid when no request needs a new page; nothing below indexes
@@ -78,20 +88,24 @@ def alloc_extend_naive(
     num2 = torch.where(done_after_1, torch.zeros_like(num1), floor_seq - ceil_prefix)
     num3 = torch.where(done_after_1, torch.zeros_like(num1), seq_lens - floor_seq)
 
+    _fr("R5-num")
     full_pages = num2 // page_size
     need_extra_page = (num3 > 0).to(torch.int64)
     pages_per_req = full_pages + need_extra_page
     end_new_pages = torch.cumsum(pages_per_req, 0)
     start_new_pages = end_new_pages - pages_per_req
+    _fr("R6-pages")
 
     num1_g = num1[owner]
     num2_g = num2[owner]
     start_new_pages_g = start_new_pages[owner]
     end_new_pages_g = end_new_pages[owner]
+    _fr("R7-gather")
 
     is_phase1 = local < num1_g
     is_phase2 = (~is_phase1) & (local < num1_g + num2_g)
 
+    _fr("R8-phase")
     val_phase1 = last_loc_g + 1 + local
 
     rel2 = torch.clamp(local - num1_g, min=0)
@@ -107,10 +121,12 @@ def alloc_extend_naive(
     page_idx3 = torch.clamp(end_new_pages_g - 1, min=0, max=free_pages.numel() - 1)
     val_phase3 = free_pages[page_idx3] * page_size + rel3
 
+    _fr("R9-out")
     out = torch.where(
         is_phase1, val_phase1, torch.where(is_phase2, val_phase2, val_phase3)
     )
     out_indices.copy_(out)
+    _fr("R10-copy")
 
 
 class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):

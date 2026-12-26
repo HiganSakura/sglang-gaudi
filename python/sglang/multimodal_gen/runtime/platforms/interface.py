@@ -51,6 +51,7 @@ class AttentionBackendEnum(enum.Enum):
     SUBBLOCK_SPARSE_ATTN = enum.auto()
     CUBE_SPARSE_ATTN = enum.auto()
     FP8_FA_SM120 = enum.auto()
+    HPU_FUSED_SDPA = enum.auto()
     NO_ATTENTION = enum.auto()
 
     def __str__(self):
@@ -86,6 +87,7 @@ class PlatformEnum(enum.Enum):
     NPU = enum.auto()
     MUSA = enum.auto()
     XPU = enum.auto()
+    HPU = enum.auto()
     OOT = enum.auto()
     UNSPECIFIED = enum.auto()
 
@@ -142,6 +144,14 @@ class Platform:
     def apply_server_args_defaults(self, server_args: ServerArgs) -> None:
         """Apply defaults before argument normalization and validation."""
         pass
+
+    def resolve_dtype(self, dtype: torch.dtype) -> torch.dtype:
+        """The dtype this platform runs a configured precision in."""
+        return dtype
+
+    def empty_cache(self) -> None:
+        """Return cached device memory to the device allocator."""
+        torch.get_device_module().empty_cache()
 
     def get_compile_backend(self, mode: str | None = None) -> str:
         """Return the backend used to compile diffusion modules."""
@@ -219,7 +229,7 @@ class Platform:
 
     @lru_cache(maxsize=1)
     def is_hpu(self) -> bool:
-        return hasattr(torch, "hpu") and torch.hpu.is_available()
+        return self._enum == PlatformEnum.HPU
 
     @lru_cache(maxsize=1)
     def is_xpu(self) -> bool:

@@ -152,3 +152,41 @@ def test_audio_snake_first_call_matches_repeated_calls():
         check=True,
         timeout=120,
     )
+
+
+@pytest.mark.parametrize("latent_t,frames", [(2, 5), (7, 22), (12, 39)])
+def test_temporal_decode_yields_17n_plus_5_frames_down_to_one_still_clip(latent_t, frames):
+    """A 2-latent-frame clip (the output_mode="still" shape) decodes to 5 frames instead of no chunk at all."""
+    from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.klvae import (
+        AutoencoderKL,
+    )
+
+    class _TemporalOnly:
+        training = False
+        # AutoencoderKL.setup_forward of the released checkpoint (clip_length=17, token_drop=3, vae_ratio_t=4).
+        vae_ratio_t = 4
+        clip_length = 17
+        token_drop = 3
+        frame_pre_padding = 3
+        tokens_chunk_size = 5
+        token_overlap = 2
+        frame_overlap = 5
+        isolated_first_frame = False
+        isolated_last_frame = False
+
+        def __init__(self):
+            self._blend_weight_cache = {}
+        decode_temporal = AutoencoderKL.decode_temporal
+        blend = AutoencoderKL.blend
+        _decode_temporal_streaming = AutoencoderKL._decode_temporal_streaming
+        _decode_temporal_output_frame_plan = AutoencoderKL._decode_temporal_output_frame_plan
+        _decode_temporal_pad_frames = AutoencoderKL._decode_temporal_pad_frames
+
+        def _adaptive_decode(self, z):
+            return z[:, :1].repeat_interleave(self.vae_ratio_t, dim=2)
+
+    vae = _TemporalOnly()
+    z = torch.arange(latent_t, dtype=torch.float32).view(1, 1, latent_t, 1, 1)
+    decoded = vae.decode_temporal(z)
+    assert decoded.shape[2] == frames
+    assert decoded[0, 0, 0].item() == 0.0

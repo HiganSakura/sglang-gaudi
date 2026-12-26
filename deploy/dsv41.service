@@ -1,0 +1,26 @@
+[Unit]
+Description=DeepSeek-V4.1 DP-X serving (Intel Gaudi)
+Documentation=file:///opt/sglang-gaudi/devtools/hpu/DSV41.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# The launcher sources devtools/hpu/profiles/<name>.env, so every knob lives in one reviewed file rather than in this unit.
+Environment=DSV41_REPO=/opt/sglang-gaudi
+Environment=DSV41_PROFILE=dsv41-1017-dp1
+ExecStart=/opt/sglang-gaudi/devtools/hpu/dsv41_serve.sh --foreground
+Restart=on-failure
+RestartSec=30
+
+# The expert host tier locks the checkpoint's expert tensors with mlock (SERVING_PERFORMANCE.md 620) and the scheduler opens
+# the device files and its listening socket; the defaults here are far below what that needs.
+LimitMEMLOCK=infinity
+LimitNOFILE=1048576
+KillMode=mixed
+TimeoutStopSec=120
+# A cold boot reads a 300 GB checkpoint and builds the HPU graphs: minutes, not seconds.
+TimeoutStartSec=1800
+
+[Install]
+WantedBy=multi-user.target

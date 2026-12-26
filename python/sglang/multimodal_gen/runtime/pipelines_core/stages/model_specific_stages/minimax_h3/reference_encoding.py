@@ -126,11 +126,12 @@ def minimax_h3_resolve_reference_image_shape(
     *,
     width: int | float,
     height: int | float,
+    short_edge: int = MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE,
 ) -> dict[str, Any]:
     """Resolve a ref2va image independently from the target canvas.
 
-    The image keeps its display ratio, always targets a 2048px short edge (even
-    when that requires upscaling), and rounds both dimensions independently to
+    The image keeps its display ratio, always targets short_edge (2048px unless admission
+    shrinks it to fit, even when that requires upscaling), and rounds both dimensions independently to
     the nearest 32px grid. Unlike target/video ``adapt_shape_v1``, reference
     images have no area-cap branch.
     """
@@ -157,7 +158,7 @@ def minimax_h3_resolve_reference_image_shape(
             f"1:4 to 4:1, got {source_width:g}x{source_height:g}"
         )
 
-    scale = MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE / min(source_width, source_height)
+    scale = short_edge / min(source_width, source_height)
     target_width = _nearest_multiple(
         source_width * scale, MINIMAX_H3_REFERENCE_IMAGE_MULTIPLE
     )
@@ -167,7 +168,7 @@ def minimax_h3_resolve_reference_image_shape(
     return {
         "geometry": "reference_image_resolved",
         "shape_policy_version": "reference_image_short_edge_v1",
-        "base_short_edge": MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE,
+        "base_short_edge": short_edge,
         "effective_short_edge": min(target_width, target_height),
         "size_mode": "short_edge",
         "multiple": MINIMAX_H3_REFERENCE_IMAGE_MULTIPLE,
@@ -284,11 +285,46 @@ def _load_waveform(
     return waveform, source_rate
 
 
-@functools.lru_cache(maxsize=8)
-def _audio_resampler(source_rate: int):
-    import torchaudio
+# torchaudio.transforms.Resample(source_rate, 32000) with its defaults (sinc_interp_hann, lowpass_filter_width 6,
+# rolloff 0.99, kernel computed in float64 and kept as float32), copied from torchaudio 2.9.1
+# (functional._get_sinc_resample_kernel / _apply_sinc_resample_kernel, BSD-2-Clause): the Habana torch build has no
+# torchaudio, and a PyPI wheel does not match its ABI.
+_RESAMPLE_LOWPASS_FILTER_WIDTH = 6
+_RESAMPLE_ROLLOFF = 0.99
 
-    return torchaudio.transforms.Resample(source_rate, MINIMAX_H3_AUDIO_SAMPLE_RATE)
+
+@functools.lru_cache(maxsize=8)
+def _audio_resample_kernel(source_rate: int) -> tuple[torch.Tensor, int, int, int]:
+    """The [new, 1, taps] float32 kernel, its half width and the gcd-reduced rates."""
+    gcd = math.gcd(int(source_rate), MINIMAX_H3_AUDIO_SAMPLE_RATE)
+    orig_freq = int(source_rate) // gcd
+    new_freq = MINIMAX_H3_AUDIO_SAMPLE_RATE // gcd
+    base_freq = min(orig_freq, new_freq) * _RESAMPLE_ROLLOFF
+    width = math.ceil(_RESAMPLE_LOWPASS_FILTER_WIDTH * orig_freq / base_freq)
+    idx = torch.arange(-width, width + orig_freq, dtype=torch.float64)[None, None] / orig_freq
+    t = torch.arange(0, -new_freq, -1)[:, None, None] / new_freq + idx
+    t *= base_freq
+    t = t.clamp_(-_RESAMPLE_LOWPASS_FILTER_WIDTH, _RESAMPLE_LOWPASS_FILTER_WIDTH)
+    window = torch.cos(t * math.pi / _RESAMPLE_LOWPASS_FILTER_WIDTH / 2) ** 2
+    t *= math.pi
+    scale = base_freq / orig_freq
+    kernels = torch.where(t == 0, torch.tensor(1.0).to(t), t.sin() / t)
+    kernels *= window * scale
+    return kernels.to(dtype=torch.float32), width, orig_freq, new_freq
+
+
+def _resample_to_audio_rate(waveform: torch.Tensor, source_rate: int) -> torch.Tensor:
+    """[..., time] float waveform at ``source_rate`` -> 32 kHz."""
+    kernel, width, orig_freq, new_freq = _audio_resample_kernel(int(source_rate))
+    shape = waveform.size()
+    waveform = waveform.view(-1, shape[-1])
+    num_wavs, length = waveform.shape
+    waveform = torch.nn.functional.pad(waveform, (width, width + orig_freq))
+    resampled = torch.nn.functional.conv1d(waveform[:, None], kernel, stride=orig_freq)
+    resampled = resampled.transpose(1, 2).reshape(num_wavs, -1)
+    target_length = torch.ceil(torch.as_tensor(new_freq * length / orig_freq)).long()
+    resampled = resampled[..., :target_length]
+    return resampled.view(shape[:-1] + resampled.shape[-1:])
 
 
 @torch.inference_mode()
@@ -319,7 +355,7 @@ def minimax_h3_encode_reference_audio_rows(
     if waveform.numel() == 0:
         raise ValueError(f"reference audio is empty: {audio_path}")
     if int(source_rate) != MINIMAX_H3_AUDIO_SAMPLE_RATE:
-        waveform = _audio_resampler(int(source_rate))(waveform)
+        waveform = _resample_to_audio_rate(waveform, int(source_rate))
     waveform = waveform.to(device)
 
     with (

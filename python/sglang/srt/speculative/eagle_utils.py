@@ -24,6 +24,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_hip,
+    is_hpu,
     is_musa,
     is_npu,
     is_xpu,
@@ -46,6 +47,7 @@ _is_npu = is_npu()
 _is_musa = is_musa()
 _is_xpu = is_xpu()
 _is_cpu = is_cpu()
+_is_hpu = is_hpu()
 
 logger = logging.getLogger(__name__)
 
@@ -93,7 +95,8 @@ def _eagle_prefill_tail_tokens(
 ) -> torch.Tensor:
     """Per-seq tail token for EAGLE prefill rotation; uses next prompt token for
     non-final chunks (chunked-prefill chain consistency, see PR #26329)."""
-    tail_tokens = next_token_ids.to(batch.input_ids.dtype)
+    # The sampler's ids may be host-side (Gaudi); the rotation concatenates them with the device input ids.
+    tail_tokens = next_token_ids.to(device=batch.input_ids.device, dtype=batch.input_ids.dtype)
     next_prompt_token = batch.chunked_req_next_prompt_token
     if next_prompt_token is not None:
         for i, r in enumerate(batch.reqs):
@@ -117,16 +120,24 @@ def organize_draft_results(
     score_list = torch.cat(score_list, dim=1).flatten(1)
     # b, (topk + (num_steps-1) * topk)
     ss_token_list = torch.cat(token_list, dim=1)
-    top_scores = torch.topk(score_list, num_draft_token - 1, dim=-1)
-    top_scores_index = top_scores.indices
-    top_scores_index = torch.sort(top_scores_index).values
-    maybe_detect_oob(
-        top_scores_index,
-        0,
-        ss_token_list.shape[1],
-        "organize_draft_results: top_scores_index OOB for gather on ss_token_list",
-    )
-    draft_tokens = torch.gather(ss_token_list, index=top_scores_index, dim=1)
+    if ss_token_list.shape[1] == num_draft_token - 1:
+        # Every candidate is drafted (a chain): the sorted top-k is all of them, in order.
+        batch_size = ss_token_list.shape[0]
+        top_scores_index = torch.arange(
+            num_draft_token - 1, dtype=torch.long, device=ss_token_list.device
+        ).repeat(batch_size, 1)
+        draft_tokens = ss_token_list
+    else:
+        top_scores = torch.topk(score_list, num_draft_token - 1, dim=-1)
+        top_scores_index = top_scores.indices
+        top_scores_index = torch.sort(top_scores_index).values
+        maybe_detect_oob(
+            top_scores_index,
+            0,
+            ss_token_list.shape[1],
+            "organize_draft_results: top_scores_index OOB for gather on ss_token_list",
+        )
+        draft_tokens = torch.gather(ss_token_list, index=top_scores_index, dim=1)
 
     if len(parents_list) > 1:
         parent_list = torch.cat(parents_list[:-1], dim=1)
@@ -147,8 +158,9 @@ class TreeMaskMode(IntEnum):
 
 def default_tree_mask_mode() -> TreeMaskMode:
     # The CPU verify attention kernel (intel_amx) consumes the qlen x qlen
-    # QLEN_ONLY tree mask directly; FULL_MASK is for the GPU kernels.
-    return TreeMaskMode.QLEN_ONLY if _is_cpu else TreeMaskMode.FULL_MASK
+    # QLEN_ONLY tree mask directly; FULL_MASK is for the GPU kernels. Gaudi
+    # verifies chains with causal attention and builds the small mask only.
+    return TreeMaskMode.QLEN_ONLY if _is_cpu or _is_hpu else TreeMaskMode.FULL_MASK
 
 
 def build_tree_kernel_efficient(
@@ -255,6 +267,21 @@ def build_tree_kernel_efficient(
             spec_steps,
             num_verify_tokens,
             tree_mask_mode,
+        )
+    elif _is_hpu:
+        if tree_mask_mode != TreeMaskMode.QLEN_ONLY:
+            raise NotImplementedError(f"Gaudi builds QLEN_ONLY chain masks, got {tree_mask_mode!r}")
+        from sglang.srt.hardware_backend.hpu.spec_chain import build_chain_tree
+
+        build_chain_tree(
+            seq_lens,
+            topk,
+            num_verify_tokens,
+            tree_mask,
+            positions,
+            retrieve_index,
+            retrieve_next_token,
+            retrieve_next_sibling,
         )
     elif _is_cpu:
         sgl_build_tree_kernel_efficient_cpu(
@@ -446,6 +473,15 @@ def verify_tree_greedy_func(
             retrieve_next_sibling=retrieve_next_sibling,
             target_predict=target_predict,
         )
+    elif _is_hpu:
+        if topk > 1:
+            raise NotImplementedError(f"Gaudi verifies chains (topk 1), got topk {topk}")
+        from sglang.srt.hardware_backend.hpu.spec_chain import verify_chain_greedy
+
+        verify_chain_greedy(predicts, accept_index, accept_token_num, candidates, target_predict)
+    else:
+        # The outputs are preallocated empty: returning them unwritten would accept garbage silently.
+        raise NotImplementedError("verify_tree_greedy has no implementation for this platform")
     return predicts, accept_index, accept_token_num
 
 
@@ -878,6 +914,24 @@ def eagle_sample(
             tp_group.broadcast(predict, src=0)
             tp_group.broadcast(accept_index, src=0)
             tp_group.broadcast(num_correct_drafts, src=0)
+    elif _is_hpu:
+        # Gaudi has neither the CUDA sampling kernels nor sgl_kernel's renorms: one compiled graph for the chain.
+        if verify_input.tree_topk > 1 or use_rejection_sampling:
+            raise NotImplementedError(
+                "Gaudi sampled verify runs chains (topk 1) of top-1 drafts, without --speculative-use-rejection-sampling"
+            )
+        from sglang.srt.hardware_backend.hpu.spec_chain import verify_chain_sampled
+        from sglang.srt.layers.sampler import _top_k_candidates
+
+        verify_chain_sampled(
+            predict,
+            accept_index,
+            num_correct_drafts,
+            candidates,
+            next_token_logits,
+            sampling_info,
+            _top_k_candidates(sampling_info) or next_token_logits.shape[-1],
+        )
     else:
         if _is_npu:
             from sgl_kernel_npu.sample import (
