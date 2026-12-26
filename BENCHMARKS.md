@@ -11,15 +11,15 @@
 
 ## Headline results
 
-| Model / workload | Hardware and configuration | Measured result |
-| --- | --- | --- |
-| **Qwen4-35B-A3B**, decode | 1x Gaudi2, FP8 experts + FP8 KV, 32K request-table dev build, greedy | **107.1 tok/s** at 1 stream; **312.2 tok/s** at 4 streams; **469.8 tok/s** at 8 streams |
-| **Qwen4-35B-A3B**, prefill | 1x Gaudi2, FP8 card profile, AOT recipes | 8K-token prompt **0.98 s**; 20K **3.06 s**; cold 128K **24.8 s**; cached 337K-token turn first token **0.21 s** |
-| **Qwen3.8-27B**, aggregate decode | 3x Gaudi2 behind `sgl-model-gateway` (`cache_aware`) | 16 streams **665 tok/s**; 64 streams **1,659 tok/s**; 256 streams **3,607 tok/s** |
-| **Qwen3.8-27B**, prefix cache | 3 cards (0-2), 23K-token multi-turn workload | **23/23** follow-ups reused prefix; **99.2%** prompt tokens cached; TTFT **0.18 s** vs ~5-10 s cold |
-| **DeepSeek-V4.1-Flash**, decode | 4x Gaudi2, TP2 x PP2, greedy | **13.9-14.3 ms/token** single-stream; **96.3 tok/s** at 2 streams; **130.3 tok/s** at 4 streams |
-| **DeepSeek-V4.1-Flash**, multi-replica | 8x Gaudi2 (2 replicas of the 4-card deployment) | **115.4 tok/s** per replica at 4 streams; **230.8 tok/s** aggregate |
-| **MiniMax-H3 Ref2VA**, 5 s 1344x768, 50 steps | 6x Gaudi2 (TP6) | **326.3 s** every step -> **114.1 s** with Spectrum; denoise **3.0x** faster |
+| Model / workload | Context | Hardware and configuration | Measured result |
+| --- | --- | --- | --- |
+| **Qwen4-35B-A3B**, decode | 32K dev profile (production profile: 1M) | 1x Gaudi2, FP8 experts + FP8 KV, 32K request-table dev build, greedy | **107.1 tok/s** at 1 stream; **312.2 tok/s** at 4 streams; **469.8 tok/s** at 8 streams |
+| **Qwen4-35B-A3B**, prefill | 1M (1,048,576) | 1x Gaudi2, FP8 card profile, AOT recipes | 8K-token prompt **0.98 s**; 20K **3.06 s**; cold 128K **24.8 s**; cached 337K-token turn first token **0.21 s** |
+| **Qwen3.8-27B**, aggregate decode | 128K (131,072) | 3x Gaudi2 behind `sgl-model-gateway` (`cache_aware`) | 16 streams **665 tok/s**; 64 streams **1,659 tok/s**; 256 streams **3,607 tok/s** |
+| **Qwen3.8-27B**, prefix cache | 128K (131,072) | 3 cards (0-2), 23K-token multi-turn workload | **23/23** follow-ups reused prefix; **99.2%** prompt tokens cached; TTFT **0.18 s** vs ~5-10 s cold |
+| **DeepSeek-V4.1-Flash**, decode | 1M (1,048,576) | 4x Gaudi2, TP2 x PP2, greedy | **13.9-14.3 ms/token** single-stream; **96.3 tok/s** at 2 streams; **130.3 tok/s** at 4 streams |
+| **DeepSeek-V4.1-Flash**, multi-replica | 1M (1,048,576) | 8x Gaudi2 (2 replicas of the 4-card deployment) | **115.4 tok/s** per replica at 4 streams; **230.8 tok/s** aggregate |
+| **MiniMax-H3 Ref2VA**, 5 s 1344x768, 50 steps | n/a (video; 46,080-row sequence) | 6x Gaudi2 (TP6) | **326.3 s** every step -> **114.1 s** with Spectrum; denoise **3.0x** faster |
 
 ## Qwen4-35B-A3B on one Gaudi2 card
 
