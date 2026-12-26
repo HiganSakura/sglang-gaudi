@@ -12,6 +12,9 @@ model ports accumulated through 2026-12-09.
 > the notes as historical measurements. Reproducing them requires matching
 > Gaudi2 hardware, driver, and SDK versions.
 
+Historical benchmark results and their measurement conditions are collected in
+[`BENCHMARKS.md`](BENCHMARKS.md).
+
 ## What is included
 
 | Area | Where |
